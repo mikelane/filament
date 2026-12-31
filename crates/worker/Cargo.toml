@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 filament-core = { path = "../core" }
+serde.workspace = true
 serde_json.workspace = true
 worker = { version = "0.10", features = ["d1"] }
 

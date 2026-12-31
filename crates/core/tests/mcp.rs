@@ -53,10 +53,14 @@ fn legacy_handshake() {
         json!({})
     );
     let (_, body) = done(legacy(json!({ "jsonrpc": "2.0", "id": "a", "method": "tools/list" })));
-    assert_eq!(
-        (&body["id"], &body["result"]["tools"][0]["name"]),
-        (&json!("a"), &json!("find_places"))
-    );
+    assert_eq!(body["id"], "a");
+    let names: Vec<_> = body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["find_spools", "find_places", "add_spools", "save_places"]);
 }
 
 #[test]

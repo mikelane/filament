@@ -3,7 +3,8 @@
 mod access;
 mod db;
 
-use filament_core::mcp::{self, McpHeaders, Reply, Step, Tool};
+use db::ToolError;
+use filament_core::mcp::{self, McpHeaders, Reply, Step};
 use worker::{Context, Date, Env, Headers, Method, Request, Response, Result, console_error, console_log, event};
 
 const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -54,19 +55,16 @@ async fn serve(request: &mut Request, env: &Env) -> Result<Response> {
         Step::Run(tool, pending) => {
             let started = Date::now().as_millis();
             let name = tool.name();
-            let outcome = run(tool, env).await.map_err(|error| {
-                console_error!("{name} failed: {error}");
-                format!("{name} failed. The details are in the Worker's logs.")
+            let outcome = db::run(tool, env).await.map_err(|error| match error {
+                ToolError::Refused(message) => message,
+                ToolError::Fault(error) => {
+                    console_error!("{name} failed: {error}");
+                    format!("{name} failed. The details are in the Worker's logs.")
+                }
             });
             console_log!("{name} ok={} ms={}", outcome.is_ok(), Date::now().as_millis() - started);
             respond(pending.finish(outcome))
         }
-    }
-}
-
-async fn run(tool: Tool, env: &Env) -> Result<serde_json::Value> {
-    match tool {
-        Tool::FindPlaces(filter) => db::find_places(env, filter).await,
     }
 }
 

@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 rsa = { version = "0.9", default-features = false, features = ["sha2"] }
 serde.workspace = true
 serde_json.workspace = true

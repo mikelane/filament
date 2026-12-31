@@ -13,7 +13,18 @@ It is built for one person, so it has no accounts, settings or web interface.
 - `migrations` is the whole database schema.
 - Cloudflare Access handles sign-in. The Worker also checks Access's signature on every request, and has no switch to turn that off.
 
-The first tool, `find_places`, lists boxes, dryers, printers and the spools in them. The rest are planned.
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `find_spools` | Finds spools by color, material, place or grams left |
+| `find_places` | Lists boxes, dryers, the AMS and printers, with the spools in each and when beads are due |
+| `add_spools` | Adds spools, usually from photos of the label and scale, and picks a home box |
+| `save_places` | Adds or changes places, and records bead changes and humidity |
+
+Logging prints, moves and finished spools comes next, then planning a print.
+
+Every write takes a `key`. Repeating a call with the same key returns the first result and changes nothing.
 
 ## Test
 

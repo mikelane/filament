@@ -4,9 +4,13 @@
 //! older revisions that start with an `initialize` handshake.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
+use crate::add::{self, AddSpools};
 use crate::places::{self, FindPlaces};
+use crate::save::{self, SavePlaces};
+use crate::spools::{self, FindSpools};
 
 pub const MODERN: &str = "2026-07-28";
 const LEGACY: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -38,13 +42,19 @@ enum Era {
 
 #[derive(Debug, PartialEq)]
 pub enum Tool {
+    FindSpools(FindSpools),
     FindPlaces(FindPlaces),
+    AddSpools(AddSpools),
+    SavePlaces(SavePlaces),
 }
 
 impl Tool {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::FindSpools(_) => "find_spools",
             Self::FindPlaces(_) => "find_places",
+            Self::AddSpools(_) => "add_spools",
+            Self::SavePlaces(_) => "save_places",
         }
     }
 }
@@ -127,8 +137,8 @@ fn route(headers: &McpHeaders, body: &[u8]) -> Result<Step, Box<Reply>> {
                 json!({ "supportedVersions": versions, "capabilities": { "tools": {} }, "serverInfo": server_info(), "instructions": INSTRUCTIONS }),
             )
         }
-        (Era::Modern, "tools/list") => cacheable(json!({ "tools": [places::definition()] })),
-        (Era::Legacy, "tools/list") => json!({ "tools": [places::definition()] }),
+        (Era::Modern, "tools/list") => cacheable(json!({ "tools": definitions() })),
+        (Era::Legacy, "tools/list") => json!({ "tools": definitions() }),
         (_, "tools/call") => {
             let tool = tool(&params).map_err(|problem| failure(era.error_status(), &id, INVALID_PARAMS, &problem))?;
             return Ok(Step::Run(tool, Pending { era, id }));
@@ -202,16 +212,32 @@ fn plain(value: &str) -> Option<String> {
     }
 }
 
+/// Always in the same order, so clients can cache the list.
+fn definitions() -> [Value; 4] {
+    [
+        spools::definition(),
+        places::definition(),
+        add::definition(),
+        save::definition(),
+    ]
+}
+
 fn tool(params: &Value) -> Result<Tool, String> {
     let name = params.get("name").and_then(Value::as_str).ok_or("params.name is required")?;
     let arguments = match params.get("arguments") {
         None | Some(Value::Null) => Value::Object(Map::new()),
         Some(arguments) => arguments.clone(),
     };
+    fn read<T: DeserializeOwned>(name: &str, arguments: Value, tool: fn(T) -> Tool) -> Result<Tool, String> {
+        serde_json::from_value(arguments)
+            .map(tool)
+            .map_err(|error| format!("{name}: {error}"))
+    }
     match name {
-        "find_places" => serde_json::from_value(arguments)
-            .map(Tool::FindPlaces)
-            .map_err(|error| format!("find_places: {error}")),
+        "find_spools" => read(name, arguments, Tool::FindSpools),
+        "find_places" => read(name, arguments, Tool::FindPlaces),
+        "add_spools" => read(name, arguments, Tool::AddSpools),
+        "save_places" => read(name, arguments, Tool::SavePlaces),
         _ => Err(format!("Unknown tool: {name}")),
     }
 }

@@ -160,6 +160,7 @@ name = "filament-core"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "chrono",
  "rand",
  "rsa",
  "rusqlite",
@@ -172,6 +173,7 @@ name = "filament-worker"
 version = "0.1.0"
 dependencies = [
  "filament-core",
+ "serde",
  "serde_json",
  "worker",
 ]
