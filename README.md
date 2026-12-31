@@ -1,6 +1,6 @@
 # filament
 
-A personal filament inventory that Claude can use. One Rust Worker on Cloudflare serves an
+A personal filament inventory that Claude and ChatGPT can use. One Rust Worker on Cloudflare serves an
 [MCP](https://modelcontextprotocol.io) endpoint, and one D1 database holds the spools, their weights
 and where they are.
 
@@ -19,11 +19,12 @@ It is built for one person, so it has no accounts, settings or web interface.
 |---|---|
 | `find_spools` | Finds spools by color, material, place or grams left |
 | `find_places` | Lists boxes, dryers, the AMS and printers, with the spools in each and when beads are due |
+| `plan_print` | Checks there is enough filament for a print, and picks the spools |
 | `add_spools` | Adds spools, usually from photos of the label and scale, and picks a home box |
 | `log_spools` | Records weights, prints, moves, drying, reservations, corrections and finished spools |
 | `save_places` | Adds or changes places, and records bead changes and humidity |
 
-Planning a print comes next.
+A print is logged at its expected weight when it is sent. The next weigh-in corrects it, and shows the waste.
 
 Every write takes a `key`. Repeating a call with the same key returns the first result and changes nothing.
 

@@ -230,9 +230,7 @@ fn add_spool(new: &NewSpool, stock: &mut Snapshot, statements: &mut Vec<Statemen
     match &place {
         Some(place) => check_place(place, slot, stock, &mut warnings)?,
         None if slot.is_some() => return Err("slot needs a place".into()),
-        None => {
-            warnings.push("No box has room and no place was given, so its place is unknown. Tell Claude where you put it.".into())
-        }
+        None => warnings.push("No box has room and no place was given, so its place is unknown. Ask him where he put it.".into()),
     }
     if home.as_ref().is_some_and(|home| home.beads_overdue != 0) {
         warnings.push("The beads in its home box are due for a change.".into());

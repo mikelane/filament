@@ -163,6 +163,15 @@ def run_checks():
     tool("log_spools", {"key": "type", "type_weights": [{"spool_type": "Overture black plastic", "empty_g": 240, "from_g": 235}]})
     check("shared weight changed", tool("find_spools", {"spool": 2})["spools"][0]["remaining_g"], 104)
 
+    plan = tool("plan_print", {"items": [{"color": "pink", "grams": 120}, {"material": "PETG", "color": "green", "grams": 60}]})
+    check("plan a print", (plan["ready"], [item["main"]["spool"] for item in plan["plans"]], plan["plans"][0]["main"]["place"]), (True, [1, 2], "Box 1"))
+    sent = tool("log_spools", {"key": "sent", "events": plan["log_when_sent"]})
+    check("log it when it's sent", [event["remaining_g"] for event in sent["logged"]], [264, 44])
+    waste = tool("log_spools", {"key": "waste", "events": [{"spool": 1, "kind": "weigh", "gross_g": 400}]})["logged"][0]
+    check("the scale shows the waste", (waste["less_than_expected_g"], waste["remaining_g"]), (27, 237))
+    check("not enough", tool("plan_print", {"items": [{"color": "pink", "grams": 300}]})["plans"][0]["answer"], "not enough")
+    check("ChatGPT's address", send(ping, jwt=jwt, Origin="https://chatgpt.com")[0], 200)
+
 
 with tempfile.TemporaryDirectory() as state, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Keys) as keys:
     threading.Thread(target=keys.serve_forever, daemon=True).start()

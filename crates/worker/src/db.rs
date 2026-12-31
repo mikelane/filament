@@ -2,6 +2,7 @@
 
 use filament_core::mcp::Tool;
 use filament_core::places::{self, FindPlaces, PlaceRow};
+use filament_core::print::{self, Held};
 use filament_core::spools::{self, SpoolRow};
 use filament_core::store::{self, NextId, Operation, Param, Plan, Snapshot, Statement};
 use filament_core::{add, log, save, time};
@@ -39,6 +40,15 @@ pub async fn run(tool: Tool, env: &Env) -> Outcome<Value> {
         Tool::FindSpools(filter) => {
             let rows: Vec<SpoolRow> = db.prepare(spools::SPOOLS_SQL).all().await?.results()?;
             Ok(spools::find(rows, &filter))
+        }
+        Tool::PlanPrint(request) => {
+            let results = db
+                .batch(vec![db.prepare(spools::SPOOLS_SQL), db.prepare(print::HELD_SQL)])
+                .await?;
+            let [spools, held] = results.as_slice() else {
+                return Err(ToolError::Fault("missing plan result".into()));
+            };
+            print::plan(&request, &spools.results::<SpoolRow>()?, &held.results::<Held>()?).map_err(ToolError::Refused)
         }
         Tool::AddSpools(request) => {
             write(&db, name, request.key.as_deref(), request.dry_run, &request, &[], |stock| {

@@ -6,6 +6,7 @@ pub mod auth;
 pub mod log;
 pub mod mcp;
 pub mod places;
+pub mod print;
 pub mod save;
 pub mod spools;
 pub mod store;

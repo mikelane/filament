@@ -62,7 +62,14 @@ fn legacy_handshake() {
         .collect();
     assert_eq!(
         names,
-        ["find_spools", "find_places", "add_spools", "log_spools", "save_places"]
+        [
+            "find_spools",
+            "find_places",
+            "plan_print",
+            "add_spools",
+            "log_spools",
+            "save_places"
+        ]
     );
 }
 
@@ -181,6 +188,7 @@ fn origins() {
     for origin in [
         None,
         Some("https://claude.ai"),
+        Some("https://chatgpt.com"),
         Some("https://filament.mikelane.io"),
         Some("http://localhost:6274"),
         Some("http://127.0.0.1:1"),
@@ -190,6 +198,8 @@ fn origins() {
     for origin in [
         "https://evil.com",
         "https://claude.ai.evil.com",
+        "https://chatgpt.com.evil.com",
+        "http://chatgpt.com",
         "http://claude.ai",
         "http://localhost.evil.com",
         "null",

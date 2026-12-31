@@ -195,7 +195,7 @@ impl Book {
         let mut warnings = Vec::new();
         let mut result = Map::new();
         match event.kind {
-            Kind::Weigh => self.weigh(event, index, &mut warnings)?,
+            Kind::Weigh => self.weigh(event, index, &mut result, &mut warnings)?,
             Kind::Use => self.use_up(event, index, &mut result, &mut warnings)?,
             Kind::Move => self.relocate(event, index, MOVE_SQL, &mut warnings)?,
             Kind::Dry => {
@@ -277,7 +277,13 @@ impl Book {
 
     // One function for each kind of event.
 
-    fn weigh(&mut self, event: &Event, index: usize, warnings: &mut Vec<String>) -> Result<(), String> {
+    fn weigh(
+        &mut self,
+        event: &Event,
+        index: usize,
+        result: &mut Map<String, Value>,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), String> {
         let gross = event.gross_g.ok_or("weigh needs gross_g, the scale weight with the spool")?;
         positive(event.gross_g, "gross_g")?;
         if let Some((_, lightest, _)) = self.empty(&self.stock.spools[index])
@@ -288,13 +294,32 @@ impl Book {
             ));
         }
         let at = self.time(event)?;
-        if self.last_scale(event.spool).is_some_and(|last| last.at > at) {
-            warnings.push("It has been weighed since then, so this is kept as history and changes nothing.".into());
-        } else if self
-            .gross_now(event.spool)
-            .is_some_and(|before| gross > before + SCALE_NOISE_G)
-        {
-            warnings.push("That's heavier than expected. Check it's the right spool.".into());
+        if let Some(last) = self.last_scale(event.spool) {
+            if last.at > at {
+                warnings.push("It has been weighed since then, so this is kept as history and changes nothing.".into());
+            } else {
+                // Prints are logged at their expected weight, so this is where waste and canceled prints show up.
+                let used: f64 = (self.stock.readings.iter())
+                    .filter(|reading| {
+                        reading.spool_id == event.spool && (&last.at, last.id) < (&reading.at, reading.id) && reading.at <= at
+                    })
+                    .filter_map(|reading| reading.used_g)
+                    .sum();
+                let was = last.gross_g.unwrap_or_default();
+                let surprise = round(gross - (was - used));
+                result.insert("last_weighed".into(), json!(last.at));
+                if surprise < 0.0 {
+                    result.insert("less_than_expected_g".into(), json!(-surprise));
+                } else if surprise > 0.0 {
+                    result.insert("more_than_expected_g".into(), json!(surprise));
+                }
+                // More than expected is normal after a canceled print. More than last time isn't.
+                if gross > was + SCALE_NOISE_G {
+                    warnings.push(format!(
+                        "It's heavier than the {was} g it weighed last time. Check it's the right spool."
+                    ));
+                }
+            }
         }
         self.read(event, Some(gross), None, None, at);
         Ok(())
@@ -760,7 +785,9 @@ pub fn definition() -> Value {
         "description": "Record what happened to Mike's filament spools: weighed one, printed with one, moved one, dried one, \
             set some aside for a project, used one up, or fixed a mistake. Spools are named by sticker number, so use find_spools first if he gives a color. \
             Events happen in order, and all are saved or none. Tell him what's left and any warnings.\n\
-            - weigh: gross_g\n- use: used_g after a print, and project if it was reserved\n- move: place, or \"home\"\n- dry: when it was dried\n\
+            - weigh: gross_g, when it isn't printing. less_than_expected_g or more_than_expected_g is waste, or a canceled print, since the last weigh-in\n\
+            - use: used_g, the expected grams from the slicer. Log this when you send a print to the printer, for every spool it uses, and don't log it again when it ends. \
+            Add project if the filament was reserved. A failed or canceled print doesn't need undoing, because the next weigh-in corrects it\n- move: place, or \"home\"\n- dry: when it was dried\n\
             - reserve: reserve_g and project\n- release: project, to free what it held\n\
             - finish: the spool is used up. Add empty_g if he weighed the empty spool\n- reopen: undo a finish, with place\n\
             - correct: fix for wrong details, or empty_g for this spool's own empty weight\n\
@@ -778,14 +805,14 @@ pub fn definition() -> Value {
                             "spool": { "type": "integer", "description": "The number on its sticker" },
                             "kind": { "type": "string", "enum": ["weigh", "use", "move", "dry", "reserve", "release", "correct", "finish", "reopen"] },
                             "gross_g": grams("Scale weight, spool included"),
-                            "used_g": grams("Grams printed, including purge and supports"),
+                            "used_g": grams("Grams the print uses, including purge and supports"),
                             "reserve_g": grams("Grams to set aside"),
                             "empty_g": grams("Measured weight of this empty spool"),
                             "project": text("Project name, for use, reserve and release"),
                             "place": text("Where it is now, such as \"PolyDryer 2\", or \"home\""),
                             "slot": text("Slot in the AMS or printer"),
-                            "at": text("When it happened, with a UTC offset. Now if left out. For a print, when it ended"),
-                            "note": text("Such as what was printed"),
+                            "at": text("When it happened, with a UTC offset. Now if left out. For a print, when it was sent"),
+                            "note": text("For a print, always say what was printed"),
                             "fix": {
                                 "type": "object",
                                 "description": "Right values for a correct event",

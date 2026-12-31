@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use filament_core::places::{FIND_PLACES_SQL, PlaceKind, describe};
 use filament_core::spools::{self, SPOOLS_SQL};
 use filament_core::store::{NextId, Param, Plan, READINGS_SQL, SNAPSHOT_SQL, Snapshot};
-use filament_core::{add, log, save};
+use filament_core::{add, log, print, save};
 use rusqlite::{Connection, params, types::ValueRef};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -849,4 +849,234 @@ fn rust_and_the_database_always_agree() {
         }
     }
     assert!(saved > 200, "only {saved} were saved");
+}
+
+#[test]
+fn a_weigh_in_shows_the_waste() {
+    let mut db = stocked();
+    let weigh = |db: &mut Connection, gross: f64, at: &str| {
+        one(db, json!({ "spool": 6, "kind": "weigh", "gross_g": gross, "at": at })).unwrap()
+    };
+    // Logged 100 g when it was sent, but purge and a failed start took 23 g more.
+    one(
+        &mut db,
+        json!({ "spool": 6, "kind": "use", "used_g": 100, "at": "2026-12-31T01:00:00Z" }),
+    )
+    .unwrap();
+    let less = weigh(&mut db, 534.0, "2026-12-31T02:00:00Z");
+    assert_eq!(
+        (&less["less_than_expected_g"], &less["remaining_g"], &less["last_weighed"]),
+        (&json!(23.0), &json!(374.0), &json!("2026-12-30T19:00:00Z"))
+    );
+    assert!(less.get("warnings").is_none());
+    // Canceled early: more is left than expected, and that's no reason to doubt the spool.
+    one(
+        &mut db,
+        json!({ "spool": 6, "kind": "use", "used_g": 200, "at": "2026-12-31T03:00:00Z" }),
+    )
+    .unwrap();
+    let more = weigh(&mut db, 520.0, "2026-12-31T04:00:00Z");
+    assert_eq!(
+        (&more["more_than_expected_g"], &more["remaining_g"], more.get("warnings")),
+        (&json!(186.0), &json!(360.0), None)
+    );
+    // Heavier than last time is.
+    assert!(warned(
+        &weigh(&mut db, 560.0, "2026-12-31T05:00:00Z"),
+        "heavier than the 520 g"
+    ));
+    let exact = weigh(&mut db, 560.0, "2026-12-31T06:00:00Z");
+    assert!(exact.get("less_than_expected_g").is_none() && exact.get("more_than_expected_g").is_none());
+}
+
+fn plan_print(db: &Connection, request: Value) -> Result<Value, String> {
+    print::plan(
+        &serde_json::from_value(request).unwrap(),
+        &rows(db, SPOOLS_SQL, []),
+        &rows(db, print::HELD_SQL, []),
+    )
+}
+
+#[test]
+fn planning_one_color() {
+    let mut db = stocked();
+    let pink = |db: &Connection, grams: f64| plan_print(db, json!({ "items": [{ "color": "pink", "grams": grams }] })).unwrap();
+    let plan = pink(&db, 120.0);
+    let item = &plan["plans"][0];
+    assert_eq!(
+        (&plan["ready"], &item["answer"], &item["with_reserve_g"]),
+        (&json!(true), &json!("enough"), &json!(132.0))
+    );
+    assert_eq!(
+        (&item["main"]["spool"], &item["main"]["free_g"], &item["main"]["place"]),
+        (&json!(6), &json!(497.0), &json!("Box 3"))
+    );
+    assert_eq!(plan["log_when_sent"], json!([{ "spool": 6, "kind": "use", "used_g": 120.0 }]));
+    // 480 g fits, but not with 10% to spare.
+    assert_eq!(pink(&db, 480.0)["plans"][0]["answer"], "uncertain, bring a backup");
+    let short = pink(&db, 500.0);
+    assert_eq!(
+        (&short["plans"][0]["answer"], &short["ready"], short.get("log_when_sent")),
+        (&json!("not enough"), &json!(false), None)
+    );
+
+    // The Overture spool from the review: 118 to 132 g left can't promise 120 g.
+    one(&mut db, json!({ "spool": 4, "kind": "weigh", "gross_g": 367 })).unwrap();
+    let green = plan_print(
+        &db,
+        json!({ "items": [{ "material": "PETG", "color": "green", "grams": 120 }] }),
+    )
+    .unwrap()["plans"][0]
+        .clone();
+    assert_eq!(
+        (&green["answer"], &green["main"]["free_low_g"], &green["main"]["free_high_g"]),
+        (&json!("uncertain, bring a backup"), &json!(118.0), &json!(132.0))
+    );
+
+    let teal = plan_print(&db, json!({ "items": [{ "color": "teal", "grams": 20 }] })).unwrap()["plans"][0].clone();
+    assert_eq!(
+        (&teal["answer"], &teal["amount_unknown"][0]["spool"]),
+        (&json!("not enough"), &json!(2))
+    );
+    let purple = plan_print(
+        &db,
+        json!({ "items": [{ "material": "PLA", "color": "purple", "grams": 20 }] }),
+    )
+    .unwrap()["plans"][0]
+        .clone();
+    assert_eq!(purple["other_colors"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn planning_respects_reservations() {
+    let mut db = stocked();
+    one(
+        &mut db,
+        json!({ "spool": 6, "kind": "reserve", "reserve_g": 400, "project": "Case" }),
+    )
+    .unwrap();
+    let ask = |project: Value| {
+        plan_print(
+            &db,
+            json!({ "items": [{ "color": "pink", "grams": 120 }], "project": project }),
+        )
+        .unwrap()
+    };
+    assert_eq!(ask(json!("case"))["plans"][0]["answer"], "enough");
+    assert_eq!(ask(json!("case"))["log_when_sent"][0]["project"], "case");
+    assert_eq!(
+        (
+            &ask(json!(null))["plans"][0]["answer"],
+            &ask(json!("Sign"))["plans"][0]["main"]["free_g"]
+        ),
+        (&json!("not enough"), &json!(97.0))
+    );
+}
+
+#[test]
+fn planning_looks_at_the_whole_print() {
+    let mut db = database();
+    let spool = |brand: &str, left: f64| json!({ "brand": brand, "material": "PLA", "color": "Pink", "gross_g": 212.0 + left, "spool_type": "MatterHackers Build" });
+    add(
+        &mut db,
+        json!({ "spools": [spool("Alpha", 132.0), spool("Beta", 150.0), spool("Beta", 700.0)] }),
+    )
+    .unwrap();
+    db.execute_batch("UPDATE spools SET finished_at = '2026-12-31T17:00:00Z', place_id = NULL WHERE id = 3")
+        .unwrap();
+    // Any pink could take the smaller Alpha spool, but the second item needs exactly that one.
+    let plan = plan_print(
+        &db,
+        json!({ "items": [{ "color": "pink", "grams": 120 }, { "text": "Alpha pink", "grams": 120 }] }),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            &plan["ready"],
+            &plan["plans"][0]["main"]["spool"],
+            &plan["plans"][1]["main"]["spool"]
+        ),
+        (&json!(true), &json!(2), &json!(1))
+    );
+    // With nothing competing, the smallest spool that's big enough is used up first.
+    assert_eq!(
+        plan_print(&db, json!({ "items": [{ "color": "pink", "grams": 100 }] })).unwrap()["plans"][0]["main"]["spool"],
+        1
+    );
+    // 110% of 110 g is exactly what's asked of a 121 g spool, whatever floating point says.
+    add(&mut db, json!({ "spools": [spool("Exact", 121.0)] })).unwrap();
+    assert_eq!(
+        plan_print(&db, json!({ "items": [{ "text": "exact", "grams": 110 }] })).unwrap()["ready"],
+        true
+    );
+    // One spool isn't promised twice.
+    let twice = plan_print(
+        &db,
+        json!({ "items": [{ "spool": 2, "grams": 80 }, { "spool": 2, "grams": 80 }] }),
+    )
+    .unwrap();
+    assert_eq!(
+        twice["plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|plan| plan["answer"] == "enough")
+            .count(),
+        1
+    );
+
+    // Two spools of the same filament can be swapped partway. Different brands can't.
+    add(&mut db, json!({ "spools": [spool("Beta", 140.0)] })).unwrap();
+    let swap = plan_print(&db, json!({ "items": [{ "text": "Beta pink", "grams": 250 }] })).unwrap()["plans"][0].clone();
+    assert_eq!(
+        (&swap["answer"], &swap["use_in_order"]),
+        (&json!("enough, with a spool change"), &json!([2, 5]))
+    );
+    let mixed = plan_print(&db, json!({ "items": [{ "color": "pink", "grams": 400 }] })).unwrap()["plans"][0].clone();
+    assert_eq!(
+        (&mixed["answer"], &mixed["together_g"]),
+        (&json!("not enough"), &json!(543.0))
+    );
+}
+
+#[test]
+fn planning_refuses_vague_requests() {
+    let db = stocked();
+    for (request, problem) in [
+        (json!({ "items": [] }), "1 to 16"),
+        (json!({ "items": [{ "grams": 50 }] }), "say which filament"),
+        (json!({ "items": [{ "grams": 0, "color": "pink" }] }), "more than 0"),
+        (json!({ "items": [{ "grams": 5, "spool": 99 }] }), "no spool 99"),
+        (
+            json!({ "items": [{ "grams": 5, "spool": 1 }], "reserve_pct": 200 }),
+            "reserve_pct",
+        ),
+    ] {
+        let error = plan_print(&db, request).unwrap_err();
+        assert!(error.contains(problem), "{error}");
+    }
+    // The wrong diameter never matches by color.
+    assert_eq!(
+        plan_print(
+            &db,
+            json!({ "items": [{ "grams": 5, "color": "pink", "diameter_mm": 2.85 }] })
+        )
+        .unwrap()["plans"][0]["answer"],
+        "not enough"
+    );
+}
+
+/// A big inventory and a nine-color print still have to be quick.
+#[test]
+fn planning_a_big_print_is_quick() {
+    let mut db = database();
+    for batch in 0..12 {
+        let spools: Vec<Value> = (0..25).map(|n| json!({ "brand": format!("Brand {}", n % 4), "material": "PLA", "color": "White", "gross_g": 262 + batch * 20 + n, "spool_type": "MatterHackers Build", "place": "Shelf" })).collect();
+        add(&mut db, json!({ "spools": spools })).unwrap();
+    }
+    let items: Vec<Value> = (0..16).map(|n| json!({ "color": "white", "grams": 200 + n })).collect();
+    let started = std::time::Instant::now();
+    let plan = plan_print(&db, json!({ "items": items })).unwrap();
+    assert_eq!(plan["ready"], true, "{plan}");
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
 }

@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::add::{self, AddSpools};
 use crate::log::{self, LogSpools};
 use crate::places::{self, FindPlaces};
+use crate::print::{self, PlanPrint};
 use crate::save::{self, SavePlaces};
 use crate::spools::{self, FindSpools};
 
@@ -45,6 +46,7 @@ enum Era {
 pub enum Tool {
     FindSpools(FindSpools),
     FindPlaces(FindPlaces),
+    PlanPrint(PlanPrint),
     AddSpools(AddSpools),
     LogSpools(LogSpools),
     SavePlaces(SavePlaces),
@@ -55,6 +57,7 @@ impl Tool {
         match self {
             Self::FindSpools(_) => "find_spools",
             Self::FindPlaces(_) => "find_places",
+            Self::PlanPrint(_) => "plan_print",
             Self::AddSpools(_) => "add_spools",
             Self::LogSpools(_) => "log_spools",
             Self::SavePlaces(_) => "save_places",
@@ -216,10 +219,11 @@ fn plain(value: &str) -> Option<String> {
 }
 
 /// Always in the same order, so clients can cache the list.
-fn definitions() -> [Value; 5] {
+fn definitions() -> [Value; 6] {
     [
         spools::definition(),
         places::definition(),
+        print::definition(),
         add::definition(),
         log::definition(),
         save::definition(),
@@ -240,6 +244,7 @@ fn tool(params: &Value) -> Result<Tool, String> {
     match name {
         "find_spools" => read(name, arguments, Tool::FindSpools),
         "find_places" => read(name, arguments, Tool::FindPlaces),
+        "plan_print" => read(name, arguments, Tool::PlanPrint),
         "add_spools" => read(name, arguments, Tool::AddSpools),
         "log_spools" => read(name, arguments, Tool::LogSpools),
         "save_places" => read(name, arguments, Tool::SavePlaces),
@@ -249,7 +254,9 @@ fn tool(params: &Value) -> Result<Tool, String> {
 
 const INSTRUCTIONS: &str = "The live record of Mike's 3D printer filament: his spools and the storage boxes, dry boxes, dryers, AMS, \
     printers and shelf that hold them. Check here first for any question about his filament, spools or filament boxes, before \
-    email, past chats or memory, which can be out of date.";
+    email, past chats or memory, which can be out of date. For a print: use plan_print to check there's enough and pick the spools. \
+    When you send it to the printer, call log_spools right away with the expected grams for each spool, without waiting to be asked. \
+    A failed or canceled print doesn't need undoing, because the next weigh-in corrects the total.";
 
 fn server_info() -> Value {
     json!({ "name": "filament", "title": "Filament inventory", "version": env!("CARGO_PKG_VERSION") })
@@ -281,14 +288,14 @@ fn failure(status: u16, id: &Value, code: i32, message: &str) -> Box<Reply> {
     })
 }
 
-/// Browsers always send `Origin`. Anything but Claude, this site or a local client is refused.
+/// Browsers always send `Origin`. Anything but Claude, ChatGPT, this site or a local client is refused.
 pub fn origin_allowed(origin: Option<&str>, own_host: &str) -> bool {
     let Some(origin) = origin else { return true };
     let Some((scheme, host)) = origin.split_once("://") else {
         return false;
     };
     match scheme {
-        "https" => host == own_host || host == "claude.ai" || host == "claude.com",
+        "https" => host == own_host || ["claude.ai", "claude.com", "chatgpt.com"].contains(&host),
         "http" => {
             let name = host.rsplit_once(':').map_or(host, |(name, _port)| name);
             name == "localhost" || name == "127.0.0.1"
