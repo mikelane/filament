@@ -98,8 +98,9 @@ pub fn describe(rows: Vec<PlaceRow>) -> Result<Value, serde_json::Error> {
 pub fn definition() -> Value {
     json!({
         "name": "find_places",
-        "title": "Find places",
-        "description": "List the places filament can be: storage boxes, dryers, the AMS, printers and the shelf. \
+        "title": "Find filament boxes and places",
+        "description": "Look up Mike's filament boxes and everywhere else his filament can be: storage boxes, dry boxes and dryers, \
+            the AMS, printers and the shelf. Use this for questions like \"what filament boxes do I have?\" or \"what's in Box 3?\". \
             Shows the spools in each, when its beads were changed and are due, and its last humidity reading. \
             With no input it lists everything. A box's capacity is a guide in 1 kg spools.",
         "inputSchema": {

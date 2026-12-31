@@ -216,7 +216,9 @@ fn tool(params: &Value) -> Result<Tool, String> {
     }
 }
 
-const INSTRUCTIONS: &str = "Mike's 3D printer filament inventory. Boxes, dryers, the AMS, printers and the shelf are all places.";
+const INSTRUCTIONS: &str = "The live record of Mike's 3D printer filament: his spools and the storage boxes, dry boxes, dryers, AMS, \
+    printers and shelf that hold them. Check here first for any question about his filament, spools or filament boxes, before \
+    email, past chats or memory, which can be out of date.";
 
 fn server_info() -> Value {
     json!({ "name": "filament", "title": "Filament inventory", "version": env!("CARGO_PKG_VERSION") })
