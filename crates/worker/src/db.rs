@@ -3,8 +3,8 @@
 use filament_core::mcp::Tool;
 use filament_core::places::{self, FindPlaces, PlaceRow};
 use filament_core::spools::{self, SpoolRow};
-use filament_core::store::{self, Operation, Param, Plan, Snapshot, Statement};
-use filament_core::{add, save, time};
+use filament_core::store::{self, NextId, Operation, Param, Plan, Snapshot, Statement};
+use filament_core::{add, log, save, time};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use worker::{D1Database, D1PreparedStatement, D1Type, Date, Env, js_sys};
@@ -41,13 +41,25 @@ pub async fn run(tool: Tool, env: &Env) -> Outcome<Value> {
             Ok(spools::find(rows, &filter))
         }
         Tool::AddSpools(request) => {
-            write(&db, name, request.key.as_deref(), request.dry_run, &request, |stock| {
+            write(&db, name, request.key.as_deref(), request.dry_run, &request, &[], |stock| {
                 add::plan(&request, stock, now)
             })
             .await
         }
+        Tool::LogSpools(request) => {
+            write(
+                &db,
+                name,
+                request.key.as_deref(),
+                request.dry_run,
+                &request,
+                &request.spools(),
+                |stock| log::plan(&request, stock, now),
+            )
+            .await
+        }
         Tool::SavePlaces(request) => {
-            let mut result = write(&db, name, request.key.as_deref(), request.dry_run, &request, |stock| {
+            let mut result = write(&db, name, request.key.as_deref(), request.dry_run, &request, &[], |stock| {
                 save::plan(&request, stock, now)
             })
             .await?;
@@ -66,12 +78,13 @@ async fn write<T: Serialize>(
     key: Option<&str>,
     dry_run: bool,
     request: &T,
+    spools: &[i64],
     plan: impl FnOnce(Snapshot) -> Result<Plan, String>,
 ) -> Outcome<Value> {
     // Written back out from the parsed request, so spacing and field order don't matter.
     let request = serde_json::to_string(request)?;
     if dry_run {
-        let mut result = plan(snapshot(db).await?).map_err(ToolError::Refused)?.result;
+        let mut result = plan(snapshot(db, spools).await?).map_err(ToolError::Refused)?.result;
         result["dry_run"] = true.into();
         result["key"] = new_key(tool).into();
         return Ok(result);
@@ -84,7 +97,7 @@ async fn write<T: Serialize>(
         return earlier.replay(tool, &request).map_err(ToolError::Refused);
     }
 
-    let Plan { statements, result } = plan(snapshot(db).await?)
+    let Plan { statements, result } = plan(snapshot(db, spools).await?)
         .map_err(|problem| ToolError::Refused(format!("{}. Nothing was saved.", problem.trim_end_matches('.'))))?;
     let at = time::stamp(time::from_millis(Date::now().as_millis()));
     let record = Statement {
@@ -142,18 +155,25 @@ async fn operation(db: &D1Database, key: &str) -> worker::Result<Option<Operatio
         .await
 }
 
-async fn snapshot(db: &D1Database) -> worker::Result<Snapshot> {
-    let results = db
-        .batch(store::SNAPSHOT_SQL.iter().map(|sql| db.prepare(*sql)).collect())
-        .await?;
+/// The state a plan works from, with the weight history of the spools it touches.
+async fn snapshot(db: &D1Database, spools: &[i64]) -> worker::Result<Snapshot> {
+    let mut statements: Vec<_> = store::SNAPSHOT_SQL.iter().map(|sql| db.prepare(*sql)).collect();
+    let spools = serde_json::to_string(spools)?;
+    statements.push(db.prepare(store::READINGS_SQL).bind_refs(&D1Type::Text(&spools))?);
+    let results = db.batch(statements).await?;
     fn rows<T: DeserializeOwned>(result: Option<&worker::D1Result>) -> worker::Result<Vec<T>> {
         result.ok_or("missing snapshot result")?.results()
     }
+    let next: Vec<NextId> = rows(results.get(5))?;
     Ok(Snapshot {
         filaments: rows(results.first())?,
         types: rows(results.get(1))?,
         places: rows(results.get(2))?,
         spools: rows(results.get(3))?,
+        reservations: rows(results.get(4))?,
+        next_reservation: next.first().map_or(1, |next| next.id),
+        gross: rows(results.get(6))?,
+        readings: rows(results.get(7))?,
     })
 }
 

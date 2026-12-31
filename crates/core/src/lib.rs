@@ -3,6 +3,7 @@
 
 pub mod add;
 pub mod auth;
+pub mod log;
 pub mod mcp;
 pub mod places;
 pub mod save;

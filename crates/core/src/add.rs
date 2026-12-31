@@ -285,6 +285,8 @@ fn add_spool(new: &NewSpool, stock: &mut Snapshot, statements: &mut Vec<Statemen
     stock.spools.push(Spool {
         id,
         filament_id: filament.id,
+        spool_type_id: kind.as_ref().map(|kind| kind.id),
+        empty_g: None,
         place_id: place.map(|place| place.id),
         slot: slot.map(Into::into),
         home_id: home.map(|home| home.id),
@@ -294,7 +296,7 @@ fn add_spool(new: &NewSpool, stock: &mut Snapshot, statements: &mut Vec<Statemen
     Ok(result)
 }
 
-fn filament(new: &NewSpool, stock: &mut Snapshot, statements: &mut Vec<Statement>) -> Result<Filament, String> {
+pub(crate) fn filament(new: &NewSpool, stock: &mut Snapshot, statements: &mut Vec<Statement>) -> Result<Filament, String> {
     let wanted = Filament {
         id: next_id(stock.filaments.iter().map(|known| known.id)),
         brand: required(&new.brand, "brand")?.into(),
@@ -419,7 +421,7 @@ fn choose_home(stock: &Snapshot, filament: &Filament) -> Option<(Place, String)>
     None
 }
 
-fn check_place(place: &Place, slot: Option<&str>, stock: &Snapshot, warnings: &mut Vec<String>) -> Result<(), String> {
+pub(crate) fn check_place(place: &Place, slot: Option<&str>, stock: &Snapshot, warnings: &mut Vec<String>) -> Result<(), String> {
     let here: Vec<_> = stock.active().filter(|spool| spool.place_id == Some(place.id)).collect();
     if place.capacity.is_some_and(|capacity| here.len() as i64 >= capacity) {
         // A box's capacity is only a guide, because small spools fit differently.

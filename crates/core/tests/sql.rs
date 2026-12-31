@@ -3,8 +3,8 @@
 use chrono::{DateTime, Utc};
 use filament_core::places::{FIND_PLACES_SQL, PlaceKind, describe};
 use filament_core::spools::{self, SPOOLS_SQL};
-use filament_core::store::{Param, Plan, SNAPSHOT_SQL, Snapshot};
-use filament_core::{add, save};
+use filament_core::store::{NextId, Param, Plan, READINGS_SQL, SNAPSHOT_SQL, Snapshot};
+use filament_core::{add, log, save};
 use rusqlite::{Connection, params, types::ValueRef};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -53,12 +53,20 @@ fn spools(db: &Connection, filter: Value) -> Value {
 }
 
 fn snapshot(db: &Connection) -> Snapshot {
-    let [filaments, types, places, spools] = SNAPSHOT_SQL;
+    let [filaments, types, places, spools, reservations, next, gross] = SNAPSHOT_SQL;
+    let everything = rows::<Value>(db, "SELECT json_group_array(id) AS ids FROM spools", [])[0]["ids"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     Snapshot {
         filaments: rows(db, filaments, []),
         types: rows(db, types, []),
         places: rows(db, places, []),
         spools: rows(db, spools, []),
+        reservations: rows(db, reservations, []),
+        next_reservation: rows::<NextId>(db, next, [])[0].id,
+        gross: rows(db, gross, []),
+        readings: rows(db, READINGS_SQL, [everything]),
     }
 }
 
@@ -448,4 +456,397 @@ fn changing_places() {
         let error = save_places(&mut db, request).unwrap_err();
         assert!(error.contains(problem), "{error}");
     }
+}
+
+/// Saves events, then checks that the sums in Rust and in the database's views agree on every spool.
+fn log(db: &mut Connection, request: Value) -> Result<Value, String> {
+    let plan = log::plan(&serde_json::from_value(request).unwrap(), snapshot(db), now())?;
+    let result = save(db, plan)?;
+    let mut last = std::collections::BTreeMap::new();
+    for event in result["logged"].as_array().unwrap() {
+        last.insert(event["spool"].as_i64().unwrap(), event.clone());
+    }
+    if result.get("type_weights").is_none() {
+        for (spool, event) in last {
+            let stored = spools(db, json!({ "spool": spool }))["spools"][0].clone();
+            for field in [
+                "remaining_g",
+                "remaining_low_g",
+                "remaining_high_g",
+                "reserved_g",
+                "place",
+                "slot",
+                "home",
+            ] {
+                assert_eq!(
+                    event.get(field),
+                    stored.get(field),
+                    "spool {spool}: {field}\n{event}\n{stored}"
+                );
+            }
+        }
+    }
+    assert!(rows::<Value>(db, "PRAGMA foreign_key_check", []).is_empty());
+    Ok(result)
+}
+
+fn one(db: &mut Connection, event: Value) -> Result<Value, String> {
+    log(db, json!({ "events": [event] })).map(|result| result["logged"][0].clone())
+}
+
+fn stocked() -> Connection {
+    let mut db = database();
+    let mut six = first_six();
+    for spool in six["spools"].as_array_mut().unwrap() {
+        spool["weighed_at"] = json!("2026-12-30T19:00:00Z");
+    }
+    add(&mut db, six).unwrap();
+    db
+}
+
+fn warned(event: &Value, text: &str) -> bool {
+    event["warnings"].to_string().contains(text)
+}
+
+#[test]
+fn printing_and_weighing() {
+    let mut db = stocked();
+    // Two prints in one call both count.
+    let both = log(&mut db, json!({ "events": [{ "spool": 6, "kind": "use", "used_g": 20 }, { "spool": 6, "kind": "use", "used_g": 30.5, "note": "case lid" }] })).unwrap();
+    assert_eq!(
+        (&both["logged"][0]["remaining_g"], &both["logged"][1]["remaining_g"]),
+        (&json!(477.0), &json!(446.5))
+    );
+    // The scale takes over.
+    let weighed = one(&mut db, json!({ "spool": 6, "kind": "weigh", "gross_g": 600 })).unwrap();
+    assert_eq!((&weighed["remaining_g"], weighed.get("warnings")), (&json!(440.0), None));
+    // A late report of a print from before that is kept, but not subtracted again.
+    let late = one(
+        &mut db,
+        json!({ "spool": 6, "kind": "use", "used_g": 40, "at": "2026-12-31T06:00:00-08:00" }),
+    )
+    .unwrap();
+    assert_eq!(late["remaining_g"], 440.0);
+    assert!(warned(&late, "not subtracted again"));
+    let old = one(
+        &mut db,
+        json!({ "spool": 6, "kind": "weigh", "gross_g": 650, "at": "2026-12-31T05:00:00-08:00" }),
+    )
+    .unwrap();
+    assert_eq!(old["remaining_g"], 440.0);
+    assert!(warned(&old, "history"));
+    assert!(warned(
+        &one(&mut db, json!({ "spool": 6, "kind": "weigh", "gross_g": 640 })).unwrap(),
+        "heavier"
+    ));
+    // An uncertain empty weight stays uncertain.
+    let green = one(&mut db, json!({ "spool": 4, "kind": "use", "used_g": 60 })).unwrap();
+    assert_eq!(
+        (&green["remaining_low_g"], &green["remaining_g"]),
+        (&json!(35.0), &json!(49.0))
+    );
+    assert!(warned(
+        &one(&mut db, json!({ "spool": 4, "kind": "use", "used_g": 60 })).unwrap(),
+        "more than was left"
+    ));
+    let teal = one(&mut db, json!({ "spool": 2, "kind": "use", "used_g": 10 })).unwrap();
+    assert!(teal.get("remaining_g").is_none());
+}
+
+#[test]
+fn moving_and_drying() {
+    let mut db = stocked();
+    let moved = one(&mut db, json!({ "spool": 6, "kind": "move", "place": "polydryer 2" })).unwrap();
+    assert_eq!((&moved["place"], &moved["home"]), (&json!("PolyDryer 2"), &json!("Box 3")));
+    assert!(
+        one(&mut db, json!({ "spool": 1, "kind": "move", "place": "PolyDryer 2" }))
+            .unwrap_err()
+            .contains("is full")
+    );
+    // Swapping two spools works in one call, because events happen in order.
+    log(&mut db, json!({ "events": [{ "spool": 6, "kind": "move", "place": "home" }, { "spool": 1, "kind": "move", "place": "PolyDryer 2" }] })).unwrap();
+    one(&mut db, json!({ "spool": 6, "kind": "move", "place": "AMS", "slot": "1" })).unwrap();
+    assert!(
+        one(&mut db, json!({ "spool": 5, "kind": "move", "place": "AMS", "slot": "1" }))
+            .unwrap_err()
+            .contains("already in slot")
+    );
+    assert_eq!(
+        one(&mut db, json!({ "spool": 6, "kind": "move", "place": "AMS", "slot": "2" })).unwrap()["slot"],
+        "2"
+    );
+    assert_eq!(
+        one(&mut db, json!({ "spool": 6, "kind": "dry", "at": "2026-12-31T00:00:00Z" })).unwrap()["dried_at"],
+        "2026-12-31T00:00:00Z"
+    );
+}
+
+#[test]
+fn reserving() {
+    let mut db = stocked();
+    assert_eq!(
+        one(
+            &mut db,
+            json!({ "spool": 6, "kind": "reserve", "reserve_g": 250, "project": "Case" })
+        )
+        .unwrap()["reserved_g"],
+        250.0
+    );
+    assert!(
+        one(
+            &mut db,
+            json!({ "spool": 6, "kind": "reserve", "reserve_g": 250, "project": "Sign" })
+        )
+        .unwrap_err()
+        .contains("Only 247 g is free")
+    );
+    // Printing for the project uses up its reservation, so the grams count once.
+    let used = one(
+        &mut db,
+        json!({ "spool": 6, "kind": "use", "used_g": 100, "project": "case" }),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            &used["remaining_g"],
+            &used["reserved_g"],
+            &used["still_reserved_for_project_g"]
+        ),
+        (&json!(397.0), &json!(150.0), &json!(150.0))
+    );
+    assert!(warned(
+        &one(&mut db, json!({ "spool": 6, "kind": "use", "used_g": 5, "project": "Sign" })).unwrap(),
+        "Nothing on this spool was reserved"
+    ));
+    assert!(warned(
+        &one(&mut db, json!({ "spool": 6, "kind": "use", "used_g": 300 })).unwrap(),
+        "More is reserved"
+    ));
+    assert!(
+        one(&mut db, json!({ "spool": 6, "kind": "release", "project": "Sign" }))
+            .unwrap_err()
+            .contains("It has: Case")
+    );
+    let released = one(&mut db, json!({ "spool": 6, "kind": "release", "project": "Case" })).unwrap();
+    assert_eq!((&released["released_g"], released.get("reserved_g")), (&json!(150.0), None));
+    // Reserve and print in the same call.
+    let both = log(&mut db, json!({ "events": [{ "spool": 5, "kind": "reserve", "reserve_g": 100, "project": "Box" }, { "spool": 5, "kind": "use", "used_g": 120, "project": "Box" }] })).unwrap();
+    assert_eq!(
+        (&both["logged"][1]["remaining_g"], both["logged"][1].get("reserved_g")),
+        (&json!(281.0), None)
+    );
+    assert!(warned(
+        &one(
+            &mut db,
+            json!({ "spool": 4, "kind": "reserve", "reserve_g": 100, "project": "Box" })
+        )
+        .unwrap(),
+        "may hold less"
+    ));
+    assert!(
+        one(
+            &mut db,
+            json!({ "spool": 2, "kind": "reserve", "reserve_g": 1, "project": "Box" })
+        )
+        .unwrap_err()
+        .contains("unknown")
+    );
+}
+
+#[test]
+fn finishing_and_reopening() {
+    let mut db = stocked();
+    one(
+        &mut db,
+        json!({ "spool": 1, "kind": "reserve", "reserve_g": 50, "project": "Case" }),
+    )
+    .unwrap();
+    let done = one(&mut db, json!({ "spool": 1, "kind": "finish", "empty_g": 215 })).unwrap();
+    assert_eq!(
+        (&done["finished"], &done["projects_short"]),
+        (&json!(true), &json!([{ "project": "Case", "still_needs_g": 50.0 }]))
+    );
+    assert!(warned(&done, "right spool"));
+    let idea = &done["suggested_type_weight"];
+    assert_eq!(
+        (&idea["from_g"], &idea["empty_g"], &idea["spools"]),
+        (
+            &json!(212.0),
+            &json!(215.0),
+            &json!([{ "spool": 5, "from_g": 401.0, "to_g": 398.0 }])
+        )
+    );
+    // Nothing shared has changed yet.
+    assert_eq!(spools(&db, json!({ "spool": 5 }))["spools"][0]["remaining_g"], 401.0);
+
+    for event in [
+        json!({ "spool": 1, "kind": "weigh", "gross_g": 300 }),
+        json!({ "spool": 1, "kind": "finish" }),
+        json!({ "spool": 1, "kind": "move", "place": "Box 1" }),
+    ] {
+        assert!(one(&mut db, event).unwrap_err().contains("finished"));
+    }
+    let back = one(&mut db, json!({ "spool": 1, "kind": "reopen", "place": "home" })).unwrap();
+    assert_eq!(
+        (&back["remaining_g"], &back["place"], &back["reservations_not_restored"]),
+        (&json!(265.0), &json!("Box 1"), &json!([{ "project": "Case", "g": 50.0 }]))
+    );
+    assert!(
+        one(&mut db, json!({ "spool": 1, "kind": "reopen", "place": "home" }))
+            .unwrap_err()
+            .contains("isn't finished")
+    );
+    assert_eq!(
+        one(&mut db, json!({ "spool": 2, "kind": "finish", "empty_g": 250 })).unwrap()["suggested_type_weight"]
+            .as_str()
+            .map(|text| text.contains("no type")),
+        Some(true)
+    );
+}
+
+#[test]
+fn changing_a_shared_empty_weight() {
+    let mut db = stocked();
+    one(
+        &mut db,
+        json!({ "spool": 5, "kind": "reserve", "reserve_g": 400, "project": "Case" }),
+    )
+    .unwrap();
+    let asked = log(
+        &mut db,
+        json!({ "type_weights": [{ "spool_type": "MatterHackers Build", "empty_g": 240 }] }),
+    )
+    .unwrap_err();
+    assert!(
+        asked.contains("get his yes first")
+            && asked.contains("less than the 400 g reserved")
+            && asked.contains("different spool design"),
+        "{asked}"
+    );
+    assert!(
+        log(
+            &mut db,
+            json!({ "type_weights": [{ "spool_type": "MatterHackers Build", "empty_g": 215, "from_g": 200 }] })
+        )
+        .is_err()
+    );
+    log(
+        &mut db,
+        json!({ "type_weights": [{ "spool_type": "matterhackers build", "empty_g": 215, "from_g": 212 }] }),
+    )
+    .unwrap();
+    let red = spools(&db, json!({ "spool": 1 }))["spools"][0].clone();
+    assert_eq!(
+        (&red["remaining_g"], &red["empty_weight_from"]),
+        (&json!(265.0), &json!("measured"))
+    );
+    // A measured weight replaces the reported range.
+    log(
+        &mut db,
+        json!({ "type_weights": [{ "spool_type": "Overture black plastic", "empty_g": 241, "from_g": 235 }] }),
+    )
+    .unwrap();
+    let green = spools(&db, json!({ "spool": 4 }))["spools"][0].clone();
+    assert_eq!((&green["remaining_g"], green.get("remaining_low_g")), (&json!(103.0), None));
+}
+
+#[test]
+fn correcting() {
+    let mut db = stocked();
+    let fixed = one(
+        &mut db,
+        json!({ "spool": 1, "kind": "correct", "fix": { "color": "Crimson", "home": "Box 9", "notes": "sun-faded" } }),
+    )
+    .unwrap();
+    assert_eq!(
+        (&fixed["filament"], &fixed["home"], &fixed["place"]),
+        (&json!("MatterHackers Build PLA Crimson"), &json!("Box 9"), &json!("Box 1"))
+    );
+    // Fixing it to a known filament reuses that one.
+    assert_eq!(
+        one(&mut db, json!({ "spool": 1, "kind": "correct", "fix": { "color": "blue" } })).unwrap()["filament"],
+        "MatterHackers Build PLA Blue"
+    );
+    assert_eq!(
+        one(&mut db, json!({ "spool": 2, "kind": "correct", "empty_g": 250 })).unwrap()["remaining_g"],
+        127.0
+    );
+    assert!(warned(
+        &one(&mut db, json!({ "spool": 2, "kind": "correct", "empty_g": 400 })).unwrap(),
+        "one of them is wrong"
+    ));
+    for (event, problem) in [
+        (json!({ "spool": 1, "kind": "correct" }), "needs fix or empty_g"),
+        (
+            json!({ "spool": 1, "kind": "correct", "fix": { "spool_type": "Mystery" } }),
+            "no spool type",
+        ),
+        (
+            json!({ "spool": 1, "kind": "correct", "fix": { "home": "AMS" } }),
+            "can't be a home",
+        ),
+        (
+            json!({ "spool": 99, "kind": "weigh", "gross_g": 5 }),
+            "no spool with that number",
+        ),
+        (json!({ "spool": 1, "kind": "weigh" }), "needs gross_g"),
+        (
+            json!({ "spool": 1, "kind": "weigh", "gross_g": 100 }),
+            "lighter than the empty spool",
+        ),
+        (
+            json!({ "spool": 1, "kind": "weigh", "gross_g": 400, "place": "AMS" }),
+            "place doesn't go with",
+        ),
+        (json!({ "spool": 1, "kind": "use", "used_g": 0 }), "more than 0"),
+        (
+            json!({ "spool": 1, "kind": "use", "used_g": 5, "at": "2030-01-01T00:00:00Z" }),
+            "in the future",
+        ),
+        (json!({ "spool": 1, "kind": "move" }), "place is needed"),
+    ] {
+        let error = one(&mut db, event).unwrap_err();
+        assert!(error.contains(problem), "{error}");
+    }
+    assert!(log(&mut db, json!({})).is_err());
+}
+
+/// Hundreds of random events. After each one, `log` checks Rust's sums against the database's.
+#[test]
+fn rust_and_the_database_always_agree() {
+    let mut db = stocked();
+    let mut seed = 7u64;
+    let mut random = move |below: u64| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % below
+    };
+    let mut saved = 0;
+    for _ in 0..3000 {
+        let events: Vec<Value> = (0..=random(3))
+            .map(|_| {
+                let spool = random(6) + 1;
+                let at = format!("2026-12-31T{:02}:{:02}:00Z", random(16), random(3));
+                let project = ["Case", "Sign"][random(2) as usize];
+                let place = ["Box 1", "home", "AMS", "MK4S", "PolyDryer 1"][random(5) as usize];
+                match random(10) {
+                    0 | 1 => json!({ "spool": spool, "kind": "weigh", "gross_g": 170 + random(600), "at": at }),
+                    2 | 3 => json!({ "spool": spool, "kind": "use", "used_g": random(300) as f64 / 10.0 + 0.1, "at": at }),
+                    4 => json!({ "spool": spool, "kind": "use", "used_g": random(40) + 1, "project": project, "at": at }),
+                    5 => json!({ "spool": spool, "kind": "reserve", "reserve_g": random(120) + 1, "project": project }),
+                    6 => json!({ "spool": spool, "kind": "release", "project": project }),
+                    7 => json!({ "spool": spool, "kind": "move", "place": place }),
+                    8 if random(3) == 0 => json!({ "spool": spool, "kind": "finish", "at": at }),
+                    _ => json!({ "spool": spool, "kind": "reopen", "place": place }),
+                }
+            })
+            .collect();
+        // A refusal has to come from the rules, never from the database.
+        match log(&mut db, json!({ "events": events })) {
+            Ok(_) => saved += 1,
+            Err(error) => assert!(error.starts_with("Event "), "{error}\n{events:?}"),
+        }
+    }
+    assert!(saved > 200, "only {saved} were saved");
 }

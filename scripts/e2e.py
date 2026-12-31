@@ -139,6 +139,30 @@ def run_checks():
     again = tool("save_places", {"key": "beads", "places": [{"name": "Box 2", "beads_days": 30}], "events": [{"place": "Box 2", "kind": "beads_changed", "at": "2026-12-01T00:00:00Z"}]})
     check("bead change retried", again.get("repeat"), True)
 
+    events = [{"spool": 1, "kind": "reserve", "reserve_g": 100, "project": "Case"}, {"spool": 1, "kind": "use", "used_g": 60, "project": "Case"}, {"spool": 1, "kind": "move", "place": "PolyDryer 1"}]
+    preview = tool("log_spools", {"dry_run": True, "events": events})
+    check("log dry run", (preview["logged"][2]["remaining_g"], tool("find_spools", {"spool": 1})["spools"][0]["remaining_g"]), (437, 497))
+    logged = tool("log_spools", {"key": "log", "events": events})
+    row = tool("find_spools", {"spool": 1})["spools"][0]
+    check("reserve, print and move", (logged["logged"][2]["remaining_g"], row["remaining_g"], row["reserved_g"], row["place"], row["home"]), (437, 437, 40, "PolyDryer 1", "Box 1"))
+    check("log retried", (tool("log_spools", {"key": "log", "events": events})["repeat"], tool("find_spools", {"spool": 1})["spools"][0]["remaining_g"]), (True, 437))
+    tool("log_spools", {"key": "back", "events": [{"spool": 1, "kind": "move", "place": "home"}]})
+    tool("log_spools", {"key": "log", "events": events})
+    check("late retry of an old move", tool("find_spools", {"spool": 1})["spools"][0]["place"], "Box 1")
+    bad = tool("log_spools", {"key": "bad log", "events": [{"spool": 1, "kind": "use", "used_g": 5}, {"spool": 1, "kind": "weigh", "gross_g": 100}]})
+    check("one bad event saves nothing", ("Event 2 of 2" in bad, tool("find_spools", {"spool": 1})["spools"][0]["remaining_g"]), (True, 437))
+    with concurrent.futures.ThreadPoolExecutor(5) as pool:
+        list(pool.map(lambda n: tool("log_spools", {"key": f"print {n}", "events": [{"spool": 1, "kind": "use", "used_g": 10}]}), range(5)))
+    check("five prints at once all count", tool("find_spools", {"spool": 1})["spools"][0]["remaining_g"], 387)
+    done = tool("log_spools", {"key": "done", "events": [{"spool": 1, "kind": "finish", "empty_g": 163}]})["logged"][0]
+    check("finish", (done["projects_short"][0]["still_needs_g"], tool("find_spools", {"spool": 1})["spools"][0].get("finished_at") is not None), (40, True))
+    back = tool("log_spools", {"key": "undo", "events": [{"spool": 1, "kind": "reopen", "place": "home"}]})["logged"][0]
+    check("reopen", (back["remaining_g"], back["reservations_not_restored"][0]["project"]), (384, "Case"))
+    asked = tool("log_spools", {"key": "type", "type_weights": [{"spool_type": "Overture black plastic", "empty_g": 240}]})
+    check("a shared weight needs a yes", "get his yes first" in asked, True)
+    tool("log_spools", {"key": "type", "type_weights": [{"spool_type": "Overture black plastic", "empty_g": 240, "from_g": 235}]})
+    check("shared weight changed", tool("find_spools", {"spool": 2})["spools"][0]["remaining_g"], 104)
+
 
 with tempfile.TemporaryDirectory() as state, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Keys) as keys:
     threading.Thread(target=keys.serve_forever, daemon=True).start()

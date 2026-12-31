@@ -75,14 +75,26 @@ impl Operation {
     }
 }
 
-pub const SNAPSHOT_SQL: [&str; 4] = [
+pub const SNAPSHOT_SQL: [&str; 7] = [
     "SELECT id, brand, line, material, color, diameter_mm FROM filaments ORDER BY id",
     "SELECT id, name, empty_g, empty_low_g, empty_high_g FROM spool_types ORDER BY id",
     "SELECT p.id, p.name, p.kind, p.capacity, p.retired_at IS NOT NULL AS retired,
        COALESCE((SELECT s.beads_due <= date('now') FROM place_status s WHERE s.place_id = p.id), 0) AS beads_overdue
      FROM places p ORDER BY p.id",
-    "SELECT id, filament_id, place_id, slot, home_id, lot, finished_at IS NOT NULL AS finished FROM spools ORDER BY id",
+    "SELECT id, filament_id, spool_type_id, empty_g, place_id, slot, home_id, lot, finished_at IS NOT NULL AS finished FROM spools ORDER BY id",
+    // Open reservations, and those a finished spool gave up.
+    "SELECT v.id, v.project, v.spool_id, v.closed_at IS NOT NULL AS closed,
+       MAX(0, v.grams - COALESCE((SELECT SUM(used_g) FROM readings u WHERE u.reservation_id = v.id), 0)) AS open_g
+     FROM reservations v
+     WHERE v.closed_at IS NULL OR (v.closed_reason = 'spool finished' AND v.closed_at = (SELECT finished_at FROM spools s WHERE s.id = v.spool_id))
+     ORDER BY v.id",
+    "SELECT COALESCE(MAX(id), 0) + 1 AS id FROM reservations",
+    "SELECT spool_id, scale_g - used_since_g AS gross_g FROM spool_stock ORDER BY spool_id",
 ];
+
+/// `?1` is a JSON list of spool numbers. History grows, so only the spools in the request are read.
+pub const READINGS_SQL: &str =
+    "SELECT id, spool_id, gross_g, used_g, at FROM readings WHERE spool_id IN (SELECT value FROM json_each(?1)) ORDER BY at, id";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Filament {
@@ -117,11 +129,45 @@ pub struct Place {
 pub struct Spool {
     pub id: i64,
     pub filament_id: i64,
+    pub spool_type_id: Option<i64>,
+    /// This spool's own measured empty weight, which beats its type's.
+    pub empty_g: Option<f64>,
     pub place_id: Option<i64>,
     pub slot: Option<String>,
     pub home_id: Option<i64>,
     pub lot: Option<String>,
     pub finished: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Reservation {
+    pub id: i64,
+    pub project: String,
+    pub spool_id: i64,
+    pub closed: i64,
+    pub open_g: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NextId {
+    pub id: i64,
+}
+
+/// What a spool should weigh now, spool included.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Gross {
+    pub spool_id: i64,
+    pub gross_g: Option<f64>,
+}
+
+/// A scale reading has `gross_g`. A use has `used_g`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Reading {
+    pub id: i64,
+    pub spool_id: i64,
+    pub gross_g: Option<f64>,
+    pub used_g: Option<f64>,
+    pub at: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -130,6 +176,10 @@ pub struct Snapshot {
     pub types: Vec<SpoolType>,
     pub places: Vec<Place>,
     pub spools: Vec<Spool>,
+    pub reservations: Vec<Reservation>,
+    pub next_reservation: i64,
+    pub gross: Vec<Gross>,
+    pub readings: Vec<Reading>,
 }
 
 impl Snapshot {
@@ -165,7 +215,7 @@ pub fn next_id(ids: impl Iterator<Item = i64>) -> i64 {
 
 /// Turns a failed batch into something Claude can act on. `None` means it's a fault, not a refusal.
 pub fn refusal(error: &str) -> Option<String> {
-    const RULES: [(&str, &str); 7] = [
+    const RULES: &[(&str, &str)] = &[
         ("place is full", "That place is full"),
         ("place is retired", "That place is retired"),
         ("more spools here than that", "That place already holds more spools than that"),
@@ -177,6 +227,12 @@ pub fn refusal(error: &str) -> Option<String> {
             "lighter than the empty spool",
             "The scale weight is lighter than the empty spool",
         ),
+        (
+            "not enough unreserved filament",
+            "There isn't that much unreserved filament on the spool",
+        ),
+        ("spool is finished", "That spool is finished"),
+        ("reservation is closed", "That reservation is closed"),
         (
             "UNIQUE constraint failed",
             "The inventory changed while this was being saved. Try again with the same key",

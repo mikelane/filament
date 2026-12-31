@@ -60,7 +60,10 @@ fn legacy_handshake() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["find_spools", "find_places", "add_spools", "save_places"]);
+    assert_eq!(
+        names,
+        ["find_spools", "find_places", "add_spools", "log_spools", "save_places"]
+    );
 }
 
 #[test]

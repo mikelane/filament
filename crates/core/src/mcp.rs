@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::add::{self, AddSpools};
+use crate::log::{self, LogSpools};
 use crate::places::{self, FindPlaces};
 use crate::save::{self, SavePlaces};
 use crate::spools::{self, FindSpools};
@@ -45,6 +46,7 @@ pub enum Tool {
     FindSpools(FindSpools),
     FindPlaces(FindPlaces),
     AddSpools(AddSpools),
+    LogSpools(LogSpools),
     SavePlaces(SavePlaces),
 }
 
@@ -54,6 +56,7 @@ impl Tool {
             Self::FindSpools(_) => "find_spools",
             Self::FindPlaces(_) => "find_places",
             Self::AddSpools(_) => "add_spools",
+            Self::LogSpools(_) => "log_spools",
             Self::SavePlaces(_) => "save_places",
         }
     }
@@ -213,11 +216,12 @@ fn plain(value: &str) -> Option<String> {
 }
 
 /// Always in the same order, so clients can cache the list.
-fn definitions() -> [Value; 4] {
+fn definitions() -> [Value; 5] {
     [
         spools::definition(),
         places::definition(),
         add::definition(),
+        log::definition(),
         save::definition(),
     ]
 }
@@ -237,6 +241,7 @@ fn tool(params: &Value) -> Result<Tool, String> {
         "find_spools" => read(name, arguments, Tool::FindSpools),
         "find_places" => read(name, arguments, Tool::FindPlaces),
         "add_spools" => read(name, arguments, Tool::AddSpools),
+        "log_spools" => read(name, arguments, Tool::LogSpools),
         "save_places" => read(name, arguments, Tool::SavePlaces),
         _ => Err(format!("Unknown tool: {name}")),
     }
