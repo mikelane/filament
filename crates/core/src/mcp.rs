@@ -250,9 +250,9 @@ fn server_info() -> Value {
     json!({ "name": "filament", "title": "Filament inventory", "version": env!("CARGO_PKG_VERSION") })
 }
 
-/// Tools only change with a deploy, so an hour is safe. Private, because the server needs a sign-in.
+/// A minute, so new tools show up soon after a deploy. Private, because the server needs a sign-in.
 fn cacheable(mut result: Value) -> Value {
-    result["ttlMs"] = json!(3_600_000);
+    result["ttlMs"] = json!(60_000);
     result["cacheScope"] = json!("private");
     result
 }
