@@ -1,0 +1,10 @@
+{
+  "name": "filament",
+  "private": true,
+  "scripts": {
+    "test": "cargo test && uv run --script scripts/e2e.py",
+    "migrate": "wrangler d1 migrations apply filament-db --remote",
+    "deploy": "npm test && npm run migrate && wrangler deploy"
+  },
+  "devDependencies": { "wrangler": "^4.177.0" }
+}

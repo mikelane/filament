@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "filament",
+  "main": "build/index.js",
+  "compatibility_date": "2026-12-01",
+  "build": {
+    "cwd": "crates/worker",
+    "command": "cargo install -q worker-build@^0.10 && worker-build --release --out-dir ../../build",
+    "watch_dir": "../../crates"
+  },
+  // One address, behind Cloudflare Access. The workers.dev and preview addresses would skip the sign-in page.
+  "routes": [{ "pattern": "filament.mikelane.io", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  "vars": {
+    "ACCESS_ISSUER": "https://gentle-lake-7612.cloudflareaccess.com",
+    "ACCESS_AUD": "97ccbe5027ad8251e3c8027f432b07871549be9782b1eac0dc703fce6e3602df"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "filament-db",
+      "database_id": "a3f795c0-0141-45d4-8de5-e8cb28e14e8f",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

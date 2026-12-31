@@ -1,0 +1,141 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["cryptography>=43"]
+# ///
+"""Runs the Worker in `wrangler dev` with a local database and a stand-in for Cloudflare Access.
+
+There is no switch that turns sign-in off, so this signs its own tokens with its own key.
+"""
+
+import base64, http.server, json, os, signal, subprocess, sys, tempfile, threading, time
+import urllib.error, urllib.request
+from pathlib import Path
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+ROOT = Path(__file__).resolve().parent.parent
+PORT = 8799
+URL = f"http://127.0.0.1:{PORT}"
+failures = 0
+
+
+def b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def number(value: int) -> str:
+    return b64(value.to_bytes((value.bit_length() + 7) // 8, "big"))
+
+
+key, stranger = (rsa.generate_private_key(public_exponent=65537, key_size=2048) for _ in range(2))
+public = key.public_key().public_numbers()
+JWKS = json.dumps({"keys": [{"kid": "test", "kty": "RSA", "n": number(public.n), "e": number(public.e)}]}).encode()
+
+
+class Keys(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path == "/cdn-cgi/access/certs" else 404)
+        self.end_headers()
+        self.wfile.write(JWKS)
+
+    def log_message(self, *_):
+        pass
+
+
+def token(signer=key, **changes) -> str:
+    claims = {"iss": ISSUER, "aud": ["test-aud"], "exp": int(time.time()) + 300, "email": "me@example.com"} | changes
+    signed = f"{b64(json.dumps({'alg': 'RS256', 'kid': 'test'}).encode())}.{b64(json.dumps(claims).encode())}"
+    return f"{signed}.{b64(signer.sign(signed.encode(), padding.PKCS1v15(), hashes.SHA256()))}"
+
+
+def send(body=None, *, jwt=None, path="/mcp", method="POST", **headers):
+    data = None if body is None else body if isinstance(body, bytes) else json.dumps(body).encode()
+    request = urllib.request.Request(URL + path, data=data, method=method)
+    request.add_header("Content-Type", "application/json")
+    if jwt:
+        request.add_header("Cf-Access-Jwt-Assertion", jwt)
+    for name, value in headers.items():
+        request.add_header(name.replace("_", "-"), value)
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            status, text = response.status, response.read()
+    except urllib.error.HTTPError as error:
+        status, text = error.code, error.read()
+    try:
+        return status, json.loads(text)
+    except ValueError:
+        return status, None
+
+
+def check(name: str, actual, expected):
+    global failures
+    ok = actual == expected
+    failures += not ok
+    print("PASS" if ok else "FAIL", name, "" if ok else f"got {actual!r}, expected {expected!r}")
+
+
+def run_checks():
+    ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    check("no sign-in", send(ping)[0], 403)
+    check("nonsense token", send(ping, jwt="a.b.c")[0], 403)
+    check("someone else's key", send(ping, jwt=token(stranger))[0], 403)
+    check("expired", send(ping, jwt=token(exp=int(time.time()) - 60))[0], 403)
+    check("another app's token", send(ping, jwt=token(aud=["other"]))[0], 403)
+    check("no sign-in, other path", send(path="/", method="GET")[0], 403)
+
+    jwt = token()
+    check("ping", send(ping, jwt=jwt), (200, {"jsonrpc": "2.0", "id": 1, "result": {}}))
+    check("GET is refused", send(method="GET", jwt=jwt)[0], 405)
+    check("unknown path", send(ping, path="/nope", jwt=jwt)[0], 404)
+    check("strange website", send(ping, jwt=jwt, Origin="https://evil.com")[0], 403)
+    check("oversized body", send(b" " * 300_000, jwt=jwt)[0], 413)
+    check("notification", send({"jsonrpc": "2.0", "method": "notifications/initialized"}, jwt=jwt), (202, None))
+
+    def call(arguments):
+        body = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "find_places", "arguments": arguments}}
+        return send(body, jwt=jwt)[1]["result"]["structuredContent"]
+
+    check("all places", call({})["count"], 34)
+    check("boxes", call({"kind": "box"})["count"], 24)
+    check("Box 1 only", [place["name"] for place in call({"name": "box 1"})["places"]], ["Box 1"])
+    check("quotes are data, not SQL", call({"name": "' OR 1=1 --"})["count"], 0)
+    check("beads due", call({"beads_due": True})["count"], 0)
+
+    meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}
+    body = {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "find_places", "arguments": {"name": "AMS"}, "_meta": meta}}
+    status, reply = send(body, jwt=jwt, MCP_Protocol_Version="2026-07-28", Mcp_Method="tools/call", Mcp_Name="find_places")
+    check("new protocol", (status, reply["result"]["resultType"], reply["result"]["structuredContent"]["places"][0]["capacity"]), (200, "complete", 9))
+
+
+with tempfile.TemporaryDirectory() as state, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Keys) as keys:
+    threading.Thread(target=keys.serve_forever, daemon=True).start()
+    ISSUER = f"http://127.0.0.1:{keys.server_port}"
+    wrangler = ["npx", "wrangler"]
+    subprocess.run([*wrangler, "d1", "migrations", "apply", "filament-db", "--local", "--persist-to", state], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    log = open(Path(state) / "dev.log", "w+")
+    dev = subprocess.Popen(
+        [*wrangler, "dev", "--ip", "127.0.0.1", "--port", str(PORT), "--persist-to", state, "--var", f"ACCESS_ISSUER:{ISSUER}", "--var", "ACCESS_AUD:test-aud"],
+        cwd=ROOT, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True,
+    )
+    try:
+        for _ in range(300):
+            try:
+                send(method="GET")
+                break
+            except (urllib.error.URLError, ConnectionError, TimeoutError):
+                if dev.poll() is not None:
+                    break
+                time.sleep(1)
+        run_checks()
+    except Exception:
+        log.seek(0)
+        print(log.read()[-4000:], file=sys.stderr)
+        raise
+    finally:
+        os.killpg(dev.pid, signal.SIGTERM)
+        dev.wait(timeout=20)
+        keys.shutdown()
+
+sys.exit(f"{failures} failed" if failures else 0)
