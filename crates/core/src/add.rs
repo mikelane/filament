@@ -36,6 +36,9 @@ pub struct NewSpool {
     pub diameter_mm: Option<f64>,
     #[serde(default)]
     pub gross_g: Option<f64>,
+    /// Left out of saved requests when empty, so older calls still match when repeated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_g: Option<f64>,
     #[serde(default)]
     pub weighed_at: Option<String>,
     #[serde(default)]
@@ -100,7 +103,7 @@ pub struct NewSpoolType {
 
 const TYPE_SQL: &str = "INSERT INTO spool_types (id, name, empty_g, empty_low_g, empty_high_g, empty_source, notes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
 const FILAMENT_SQL: &str = "INSERT INTO filaments (id, brand, line, material, color, diameter_mm, density_g_cm3, sku, nozzle_min_c, nozzle_max_c, bed_min_c, bed_max_c) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
-const SPOOL_SQL: &str = "INSERT INTO spools (id, filament_id, spool_type_id, place_id, slot, home_id, lot, notes, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+const SPOOL_SQL: &str = "INSERT INTO spools (id, filament_id, spool_type_id, place_id, slot, home_id, lot, notes, created_at, sealed_g) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
 const READING_SQL: &str = "INSERT INTO readings (spool_id, kind, gross_g, at, entered_at) VALUES (?1, 'scale', ?2, ?3, ?4)";
 
 /// Plans the whole call against a snapshot, adding each new spool to it so later ones see earlier ones.
@@ -170,6 +173,12 @@ fn add_type(new: &NewSpoolType, stock: &mut Snapshot, statements: &mut Vec<State
 
 fn add_spool(new: &NewSpool, stock: &mut Snapshot, statements: &mut Vec<Statement>, now: DateTime<Utc>) -> Result<Value, String> {
     positive(new.gross_g, "gross_g")?;
+    positive(new.sealed_g, "sealed_g")?;
+    if new.sealed_g.is_some() && new.gross_g.is_some() {
+        return Err(
+            "Give sealed_g for an unopened roll or gross_g for an opened one, not both. The bag would throw off the scale".into(),
+        );
+    }
     positive(new.diameter_mm, "diameter_mm")?;
     positive(new.density_g_cm3, "density_g_cm3")?;
     let mut warnings = Vec::new();
@@ -195,7 +204,10 @@ fn add_spool(new: &NewSpool, stock: &mut Snapshot, statements: &mut Vec<Statemen
         ),
         None => None,
     };
-    let left = remaining(new.gross_g, kind.as_ref(), &mut warnings)?;
+    let left = match new.sealed_g.map(round) {
+        Some(full) => Some((full, full, full)),
+        None => remaining(new.gross_g, kind.as_ref(), &mut warnings)?,
+    };
 
     let same: Vec<&Spool> = stock.active().filter(|spool| spool.filament_id == filament.id).collect();
     if let Some(twin) = lot.and_then(|lot| {
@@ -250,6 +262,7 @@ fn add_spool(new: &NewSpool, stock: &mut Snapshot, statements: &mut Vec<Statemen
             lot.into(),
             text(&new.notes).into(),
             created.as_str().into(),
+            new.sealed_g.into(),
         ],
     });
     let weighed_at = time::parse(text(&new.weighed_at), now, "weighed_at")?;
@@ -270,6 +283,9 @@ fn add_spool(new: &NewSpool, stock: &mut Snapshot, statements: &mut Vec<Statemen
         "same_filament": same,
         "warnings": warnings,
     });
+    if new.sealed_g.is_some() {
+        result["sealed"] = true.into();
+    }
     match left {
         Some((best, low, high)) => {
             result["remaining_g"] = json!(best);
@@ -285,6 +301,7 @@ fn add_spool(new: &NewSpool, stock: &mut Snapshot, statements: &mut Vec<Statemen
         filament_id: filament.id,
         spool_type_id: kind.as_ref().map(|kind| kind.id),
         empty_g: None,
+        sealed_g: new.sealed_g,
         place_id: place.map(|place| place.id),
         slot: slot.map(Into::into),
         home_id: home.map(|home| home.id),
@@ -464,6 +481,7 @@ pub fn definition() -> Value {
         "name": "add_spools",
         "title": "Add new spools",
         "description": "Add new filament spools to Mike's inventory, usually read from photos of the label and scale. \
+            A roll still in its vacuum seal isn't weighed: give sealed_g from its label. \
             Gives each one the number to write on its sticker, the grams left and the box it belongs in. \
             Read numbers off the photo and never guess one. Tell Mike each spool's number, its box and any warnings. \
             For several spools, use dry_run first and show him the result.",
@@ -482,7 +500,8 @@ pub fn definition() -> Value {
                             "material": text("Such as PLA, PETG or HTPLA"),
                             "color": text("The color name on the label"),
                             "diameter_mm": { "type": "number", "description": "1.75 if left out" },
-                            "gross_g": { "type": "number", "description": "Scale weight in grams, spool included" },
+                            "gross_g": { "type": "number", "description": "Scale weight in grams, spool included. Not for a sealed roll" },
+                            "sealed_g": { "type": "number", "exclusiveMinimum": 0, "description": "Only for a roll still in its vacuum seal: the net grams on the label, such as 1000. Don't weigh it" },
                             "weighed_at": text("When it was weighed, with a UTC offset. Now if left out"),
                             "spool_type": text("Name of a known empty spool design, which gives its empty weight. Leave out if unsure"),
                             "place": text("Where it is going now, such as AMS or PolyDryer 2. Its home box if left out"),

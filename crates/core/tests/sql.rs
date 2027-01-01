@@ -15,6 +15,7 @@ fn database() -> Connection {
     db.execute_batch(include_str!("../../../migrations/0001_baseline.sql"))
         .unwrap();
     db.execute_batch(include_str!("../../../migrations/0002_boxes.sql")).unwrap();
+    db.execute_batch(include_str!("../../../migrations/0003_sealed.sql")).unwrap();
     db
 }
 
@@ -474,6 +475,7 @@ fn log(db: &mut Connection, request: Value) -> Result<Value, String> {
                 "remaining_low_g",
                 "remaining_high_g",
                 "reserved_g",
+                "sealed",
                 "place",
                 "slot",
                 "home",
@@ -815,6 +817,14 @@ fn correcting() {
 #[test]
 fn rust_and_the_database_always_agree() {
     let mut db = stocked();
+    add(
+        &mut db,
+        json!({ "spools": [
+            { "brand": "Polymaker", "material": "PETG", "color": "Orange", "sealed_g": 400 },
+            { "brand": "MatterHackers", "line": "Build", "material": "PLA", "color": "Red", "sealed_g": 300, "spool_type": "MatterHackers Build" }
+        ] }),
+    )
+    .unwrap();
     let mut seed = 7u64;
     let mut random = move |below: u64| {
         seed = seed
@@ -826,7 +836,7 @@ fn rust_and_the_database_always_agree() {
     for _ in 0..3000 {
         let events: Vec<Value> = (0..=random(3))
             .map(|_| {
-                let spool = random(6) + 1;
+                let spool = random(8) + 1;
                 let at = format!("2026-12-31T{:02}:{:02}:00Z", random(16), random(3));
                 let project = ["Case", "Sign"][random(2) as usize];
                 let place = ["Box 1", "home", "AMS", "MK4S", "PolyDryer 1"][random(5) as usize];
@@ -1079,4 +1089,182 @@ fn planning_a_big_print_is_quick() {
     let plan = plan_print(&db, json!({ "items": items })).unwrap();
     assert_eq!(plan["ready"], true, "{plan}");
     assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+fn sealed() -> Connection {
+    let mut db = database();
+    let roll = json!({ "brand": "Polymaker", "material": "PETG", "color": "Orange", "sealed_g": 1000, "place": "Box 4", "home": "Box 4" });
+    let added = add(&mut db, json!({ "spools": [roll] })).unwrap()["added"][0].clone();
+    assert_eq!(
+        (&added["sealed"], &added["remaining_g"], &added["warnings"]),
+        (&json!(true), &json!(1000.0), &json!([]))
+    );
+    db
+}
+
+#[test]
+fn a_sealed_roll_counts_as_full() {
+    let mut db = sealed();
+    let roll = spools(&db, json!({ "min_g": 900 }))["spools"][0].clone();
+    assert_eq!((&roll["sealed"], &roll["remaining_g"]), (&json!(true), &json!(1000.0)));
+    assert!(
+        roll.get("problem").is_none() && roll.get("empty_weight_from").is_none(),
+        "{roll}"
+    );
+    // Moving, drying and reserving don't open it.
+    for event in [
+        json!({ "spool": 1, "kind": "move", "place": "Shelf" }),
+        json!({ "spool": 1, "kind": "dry" }),
+        json!({ "spool": 1, "kind": "reserve", "reserve_g": 300, "project": "Case" }),
+    ] {
+        assert_eq!(one(&mut db, event).unwrap()["sealed"], true);
+    }
+    assert!(
+        one(
+            &mut db,
+            json!({ "spool": 1, "kind": "reserve", "reserve_g": 701, "project": "Sign" })
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn opening_a_sealed_roll() {
+    let mut db = sealed();
+    // Weighed out of the bag, before printing.
+    let open = one(&mut db, json!({ "spool": 1, "kind": "weigh", "gross_g": 1180 })).unwrap();
+    assert_eq!(
+        (
+            &open["estimated_empty_g"],
+            &open["remaining_g"],
+            open.get("sealed"),
+            open.get("warnings")
+        ),
+        (&json!(180.0), &json!(1000.0), None, None)
+    );
+    one(&mut db, json!({ "spool": 1, "kind": "use", "used_g": 319 })).unwrap();
+    let later = one(&mut db, json!({ "spool": 1, "kind": "weigh", "gross_g": 850 })).unwrap();
+    assert_eq!(
+        (&later["remaining_g"], &later["less_than_expected_g"]),
+        (&json!(670.0), &json!(11.0))
+    );
+    assert!(later.get("estimated_empty_g").is_none());
+    assert_eq!(spools(&db, json!({}))["spools"][0]["empty_weight_from"], "estimated");
+    // The estimate is only a guess, so a lighter reading is saved. A measured weight replaces it.
+    let low = one(&mut db, json!({ "spool": 1, "kind": "weigh", "gross_g": 175 })).unwrap();
+    assert_eq!(low["remaining_g"], -5.0);
+    assert_eq!(spools(&db, json!({}))["spools"][0]["problem"], "below empty weight");
+    let fixed = one(&mut db, json!({ "spool": 1, "kind": "correct", "empty_g": 170 })).unwrap();
+    assert_eq!(fixed["remaining_g"], 5.0);
+}
+
+#[test]
+fn printing_before_weighing_an_opened_roll() {
+    let mut db = sealed();
+    let first = one(
+        &mut db,
+        json!({ "spool": 1, "kind": "use", "used_g": 100, "at": "2026-12-31T01:00:00Z" }),
+    )
+    .unwrap();
+    assert_eq!((&first["remaining_g"], first.get("sealed")), (&json!(900.0), None));
+    assert!(warned(&first, "comes from the label"));
+    let second = one(
+        &mut db,
+        json!({ "spool": 1, "kind": "use", "used_g": 50, "at": "2026-12-31T02:00:00Z" }),
+    )
+    .unwrap();
+    assert!(second.get("warnings").is_none(), "{second}");
+    let weighed = one(&mut db, json!({ "spool": 1, "kind": "weigh", "gross_g": 1030 })).unwrap();
+    assert_eq!(
+        (&weighed["estimated_empty_g"], &weighed["remaining_g"]),
+        (&json!(180.0), &json!(850.0))
+    );
+
+    // Printed without logging it, so the label no longer helps.
+    let mut db = sealed();
+    let light = one(&mut db, json!({ "spool": 1, "kind": "weigh", "gross_g": 1050 })).unwrap();
+    assert!(warned(&light, "only 50 g"), "{light}");
+    let mut db = sealed();
+    let lost = one(&mut db, json!({ "spool": 1, "kind": "weigh", "gross_g": 900 })).unwrap();
+    assert!(warned(&lost, "can't be estimated") && lost["remaining_g"].is_null(), "{lost}");
+    assert_eq!(spools(&db, json!({}))["spools"][0]["problem"], "empty weight unknown");
+}
+
+#[test]
+fn sealed_rolls_with_a_known_spool() {
+    let mut db = database();
+    let roll = json!({ "brand": "MatterHackers", "line": "Build", "material": "PLA", "color": "Red", "sealed_g": 1000, "spool_type": "MatterHackers Build" });
+    add(&mut db, json!({ "spools": [roll, roll] })).unwrap();
+    // A known empty weight beats the estimate.
+    let open = one(&mut db, json!({ "spool": 1, "kind": "weigh", "gross_g": 1230 })).unwrap();
+    assert_eq!((&open["remaining_g"], open.get("warnings")), (&json!(1018.0), None));
+    assert!(warned(
+        &one(&mut db, json!({ "spool": 2, "kind": "weigh", "gross_g": 1100 })).unwrap(),
+        "recorded as 212 g"
+    ));
+}
+
+#[test]
+fn sealed_mistakes() {
+    let mut db = sealed();
+    let both = json!({ "brand": "A", "material": "PLA", "color": "Red", "sealed_g": 1000, "gross_g": 1200 });
+    assert!(add(&mut db, json!({ "spools": [both] })).unwrap_err().contains("not both"));
+    let fixed = one(&mut db, json!({ "spool": 1, "kind": "correct", "fix": { "sealed_g": 750 } })).unwrap();
+    assert_eq!((&fixed["remaining_g"], &fixed["sealed"]), (&json!(750.0), &json!(true)));
+    let other = one(
+        &mut stocked(),
+        json!({ "spool": 1, "kind": "correct", "fix": { "sealed_g": 750 } }),
+    );
+    assert!(other.unwrap_err().contains("wasn't added as a sealed roll"));
+}
+
+#[test]
+fn planning_opens_sealed_rolls_last() {
+    let mut db = database();
+    let roll =
+        |grams: f64| json!({ "brand": "MatterHackers", "line": "Build", "material": "PLA", "color": "Red", "sealed_g": grams });
+    let open = json!({ "brand": "MatterHackers", "line": "Build", "material": "PLA", "color": "Red", "gross_g": 1012, "spool_type": "MatterHackers Build" });
+    add(&mut db, json!({ "spools": [roll(500.0), open, roll(1000.0)] })).unwrap();
+    let plan =
+        |grams: f64| plan_print(&db, json!({ "items": [{ "color": "red", "grams": grams }] })).unwrap()["plans"][0].clone();
+    // The open spool has 800 g. The sealed 500 g roll is smaller, but stays shut.
+    let small = plan(100.0);
+    assert_eq!((&small["main"]["spool"], small["main"].get("sealed")), (&json!(2), None));
+    let big = plan(850.0);
+    assert_eq!(
+        (
+            &big["answer"],
+            &big["main"]["spool"],
+            &big["main"]["sealed"],
+            &big["backups"][0]["spool"]
+        ),
+        (&json!("enough"), &json!(3), &json!(true), &json!(2))
+    );
+}
+
+/// The live database already has spools and readings when 0003 runs.
+#[test]
+fn the_sealed_migration_keeps_every_figure() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../../../migrations/0001_baseline.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../../../migrations/0002_boxes.sql")).unwrap();
+    db.execute_batch(
+        "INSERT INTO filaments (brand, material, color) VALUES ('A', 'PLA', 'Red');
+         INSERT INTO spools (filament_id, spool_type_id, place_id, home_id) VALUES (1, 1, 1, 1), (1, NULL, 1, 1), (1, 3, 1, 1), (1, 1, 1, 1);
+         INSERT INTO readings (spool_id, kind, gross_g) VALUES (1, 'scale', 480), (2, 'scale', 377), (3, 'scale', 344);
+         INSERT INTO readings (spool_id, kind, used_g) VALUES (1, 'use', 20), (4, 'use', 5);
+         INSERT INTO reservations (project, spool_id, grams) VALUES ('Case', 1, 100);",
+    )
+    .unwrap();
+    let stock = || {
+        rows::<Value>(
+            &db,
+            "SELECT spool_id, place, home, scale_g, scale_at, empty_g, empty_source, remaining_g, remaining_low_g, remaining_high_g, reserved_g, problem FROM spool_stock ORDER BY spool_id",
+            [],
+        )
+    };
+    let before = stock();
+    db.execute_batch(include_str!("../../../migrations/0003_sealed.sql")).unwrap();
+    assert_eq!((before.len(), &before), (4, &stock()));
 }

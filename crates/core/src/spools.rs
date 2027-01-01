@@ -26,7 +26,7 @@ pub struct FindSpools {
 pub const SPOOLS_SQL: &str = "\
 SELECT s.id AS spool, f.brand, f.line, f.material, f.color, f.diameter_mm, f.sku, s.lot, s.notes, s.finished_at,
   k.place, k.slot, k.home, k.remaining_g, k.remaining_low_g, k.remaining_high_g, k.reserved_g, k.empty_source,
-  k.scale_at, k.problem
+  k.scale_at, k.sealed, k.problem
 FROM spools s JOIN filaments f ON f.id = s.filament_id LEFT JOIN spool_stock k ON k.spool_id = s.id
 ORDER BY s.id";
 
@@ -51,6 +51,7 @@ pub struct SpoolRow {
     pub reserved_g: Option<f64>,
     pub empty_source: Option<String>,
     pub scale_at: Option<String>,
+    pub sealed: Option<i64>,
     pub problem: Option<String>,
 }
 
@@ -98,6 +99,12 @@ pub fn find(rows: Vec<SpoolRow>, filter: &FindSpools) -> Value {
     result
 }
 
+impl SpoolRow {
+    pub fn is_sealed(&self) -> bool {
+        self.sealed == Some(1)
+    }
+}
+
 /// Leaves out empty fields, and the low and high when there's no doubt about the weight.
 fn describe(row: SpoolRow) -> Value {
     let certain = row.remaining_low_g == row.remaining_high_g;
@@ -113,6 +120,7 @@ fn describe(row: SpoolRow) -> Value {
         "material": row.material,
         "color": row.color,
         "diameter_mm": (row.diameter_mm != 1.75).then_some(row.diameter_mm),
+        "sealed": row.is_sealed().then_some(true),
         "remaining_g": row.remaining_g,
         "remaining_low_g": row.remaining_low_g.filter(|_| !certain),
         "remaining_high_g": row.remaining_high_g.filter(|_| !certain),
@@ -141,6 +149,7 @@ pub fn definition() -> Value {
             Use this for questions like \"do I have any pink?\" or \"where's my green PETG?\". With no input it lists every spool in use. \
             If a color finds nothing, list the material and look for a similar color name. \
             When remaining_low_g and remaining_high_g appear, the true amount is somewhere between them. \
+            Sealed rolls haven't been opened, so their grams come from the label. An \"estimated\" empty weight was worked out from the label too. \
             If remaining_g is missing, the amount is unknown and problem says why.",
         "inputSchema": {
             "type": "object",

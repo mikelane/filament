@@ -125,7 +125,7 @@ pub fn plan(request: &PlanPrint, rows: &[SpoolRow], held: &[Held]) -> Result<Val
         matches.push((0..rows.len()).filter(|&row| fits(rows[row], item)).collect::<Vec<_>>());
     }
 
-    let chosen = Search::run(&needs, &matches, &free);
+    let chosen = Search::run(&needs, &matches, &free, rows.iter().map(|row| row.is_sealed()).collect());
     for (item, spool) in chosen.iter().enumerate() {
         if let Some(spool) = *spool {
             free[spool] = free[spool].map(|left| left.less(needs[item].with_reserve));
@@ -153,14 +153,19 @@ pub fn plan(request: &PlanPrint, rows: &[SpoolRow], held: &[Held]) -> Result<Val
         };
         let answer = before.map_or(Answer::NotEnough, |left| left.covers(need));
 
-        // Backups are the same filament first, then the fullest.
+        // Backups are the same filament first, then the open ones, then the fullest.
         let same = |row: usize| main.is_some_and(|main| label(rows[main]) == label(rows[row]));
         let mut backups: Vec<usize> = known
             .iter()
             .copied()
             .filter(|&row| Some(row) != main && amount(&free, row) > 0.0)
             .collect();
-        backups.sort_by(|&a, &b| same(b).cmp(&same(a)).then(amount(&free, b).total_cmp(&amount(&free, a))));
+        backups.sort_by(|&a, &b| {
+            same(b)
+                .cmp(&same(a))
+                .then(rows[a].is_sealed().cmp(&rows[b].is_sealed()))
+                .then(amount(&free, b).total_cmp(&amount(&free, a)))
+        });
 
         let mut text = match answer {
             Answer::Enough => "enough",
@@ -300,6 +305,7 @@ fn describe(row: &SpoolRow, left: Free) -> Value {
         "spool": row.spool,
         "filament": label(row),
         "free_g": round(left.best),
+        "sealed": row.is_sealed().then_some(true),
         "place": row.place,
         "slot": row.slot,
         "home": row.home,
@@ -330,11 +336,13 @@ fn others(rows: &[&SpoolRow], item: &Item) -> Value {
         .collect()
 }
 
-/// Fewest items short, then fewest uncertain, then the smallest spools.
+/// Fewest items short, then fewest uncertain, then fewest sealed rolls opened, then the smallest spools.
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 struct Cost {
     short: usize,
     uncertain: usize,
+    /// Sealed rolls this would open.
+    opened: usize,
     grams: f64,
 }
 
@@ -345,6 +353,7 @@ struct Search<'a> {
     options: Vec<Vec<usize>>,
     order: Vec<usize>,
     full: Vec<f64>,
+    sealed: Vec<bool>,
     left: Vec<Option<Free>>,
     picks: Vec<Option<usize>>,
     best: Option<(Cost, Vec<Option<usize>>)>,
@@ -352,7 +361,7 @@ struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    fn run(needs: &'a [Need], matches: &[Vec<usize>], free: &[Option<Free>]) -> Vec<Option<usize>> {
+    fn run(needs: &'a [Need], matches: &[Vec<usize>], free: &[Option<Free>], sealed: Vec<bool>) -> Vec<Option<usize>> {
         let full: Vec<f64> = (0..free.len()).map(|row| amount(free, row)).collect();
         let options: Vec<Vec<usize>> = matches
             .iter()
@@ -367,6 +376,7 @@ impl<'a> Search<'a> {
                     free[a]
                         .map(|left| left.covers(*need))
                         .cmp(&free[b].map(|left| left.covers(*need)))
+                        .then(sealed[a].cmp(&sealed[b]))
                         .then(full[a].total_cmp(&full[b]))
                 });
                 rows
@@ -380,6 +390,7 @@ impl<'a> Search<'a> {
             options,
             order,
             full,
+            sealed,
             left: free.to_vec(),
             picks: vec![None; needs.len()],
             best: None,
@@ -390,6 +401,7 @@ impl<'a> Search<'a> {
             Cost {
                 short: 0,
                 uncertain: 0,
+                opened: 0,
                 grams: 0.0,
             },
         );
@@ -413,6 +425,7 @@ impl<'a> Search<'a> {
                 Answer::Uncertain => 1,
                 Answer::NotEnough => continue,
             };
+            let opens = self.sealed[row] && !self.picks.contains(&Some(row));
             self.left[row] = Some(left.less(need.with_reserve));
             self.picks[item] = Some(row);
             self.step(
@@ -420,6 +433,7 @@ impl<'a> Search<'a> {
                 Cost {
                     short: cost.short,
                     uncertain: cost.uncertain + uncertain,
+                    opened: cost.opened + usize::from(opens),
                     grams: cost.grams + self.full[row],
                 },
             );
@@ -443,8 +457,8 @@ pub fn definition() -> Value {
         "title": "Check filament for a print",
         "description": "Before a print, check whether Mike has enough filament, which spool to load and where it is. \
             Send one item for each filament in the print, with the slicer's grams including purge and supports. \
-            It keeps a 10% reserve and leaves alone what other projects have reserved. \
-            If the answer is \"uncertain\", tell him to have the backup ready. If nothing matches, other_colors lists what he has: offer a similar one, but let him choose. \
+            It keeps a 10% reserve, uses open spools before sealed rolls, and leaves alone what other projects have reserved. \
+            If the answer is \"uncertain\", tell him to have the backup ready. If a spool is sealed, tell him to open it, weigh it and log that before the print. If nothing matches, other_colors lists what he has: offer a similar one, but let him choose. \
             It changes nothing. When you send the print to the printer, log it right then by passing log_when_sent to log_spools as its events.",
         "inputSchema": {
             "type": "object",

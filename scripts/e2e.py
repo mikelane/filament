@@ -170,6 +170,11 @@ def run_checks():
     waste = tool("log_spools", {"key": "waste", "events": [{"spool": 1, "kind": "weigh", "gross_g": 400}]})["logged"][0]
     check("the scale shows the waste", (waste["less_than_expected_g"], waste["remaining_g"]), (27, 237))
     check("not enough", tool("plan_print", {"items": [{"color": "pink", "grams": 300}]})["plans"][0]["answer"], "not enough")
+    roll = tool("add_spools", {"key": "roll", "spools": [{"brand": "Polymaker", "material": "PETG", "color": "Orange", "sealed_g": 1000}]})["added"][0]
+    check("add a sealed roll", (roll["sealed"], roll["remaining_g"]), (True, 1000))
+    check("plan with a sealed roll", tool("plan_print", {"items": [{"color": "orange", "grams": 319}]})["plans"][0]["main"]["sealed"], True)
+    opened = tool("log_spools", {"key": "open", "events": [{"spool": roll["spool"], "kind": "weigh", "gross_g": 1180}]})["logged"][0]
+    check("open it", (opened["estimated_empty_g"], opened["remaining_g"], "sealed" in opened), (180, 1000, False))
     check("ChatGPT's address", send(ping, jwt=jwt, Origin="https://chatgpt.com")[0], 200)
 
 

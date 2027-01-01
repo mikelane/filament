@@ -17,6 +17,10 @@ const MAX_EVENTS: usize = 25;
 const SCALE_NOISE_G: f64 = 2.0;
 const NEARLY_EMPTY_G: f64 = 50.0;
 const DIFFERENT_DESIGN_G: f64 = 15.0;
+/// Labels are rounded and rolls are often overfilled, so only a big gap from the label means something.
+const LABEL_GAP_G: f64 = 50.0;
+/// An empty spool is rarely lighter than this share of what it holds.
+const LIGHT_SPOOL: f64 = 0.08;
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +91,8 @@ pub struct Fix {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diameter_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_g: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spool_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<String>,
@@ -122,7 +128,7 @@ const RELEASE_SQL: &str =
 const FINISH_SQL: &str =
     "UPDATE spools SET finished_at = ?2, place_id = NULL, slot = NULL, empty_g = COALESCE(?3, empty_g) WHERE id = ?1";
 const REOPEN_SQL: &str = "UPDATE spools SET finished_at = NULL, place_id = ?2, slot = ?3 WHERE id = ?1";
-const CORRECT_SQL: &str = "UPDATE spools SET filament_id = ?2, spool_type_id = ?3, empty_g = ?4, home_id = ?5, lot = COALESCE(?6, lot), notes = COALESCE(?7, notes) WHERE id = ?1";
+const CORRECT_SQL: &str = "UPDATE spools SET filament_id = ?2, spool_type_id = ?3, empty_g = ?4, home_id = ?5, lot = COALESCE(?6, lot), notes = COALESCE(?7, notes), sealed_g = ?8 WHERE id = ?1";
 const TYPE_SQL: &str =
     "UPDATE spool_types SET empty_g = ?2, empty_low_g = NULL, empty_high_g = NULL, empty_source = 'measured' WHERE id = ?1";
 
@@ -243,8 +249,30 @@ impl Book {
         Some(scale.gross_g? - used)
     }
 
-    /// Empty weights: best, lightest and heaviest.
+    /// The first scale weight shows what an unopened roll's spool weighs, if the label was right.
+    fn guess(&self, spool: &Spool) -> Option<f64> {
+        let mine = || self.stock.readings.iter().filter(|reading| reading.spool_id == spool.id);
+        let first = mine()
+            .filter(|reading| reading.gross_g.is_some())
+            .min_by_key(|reading| (reading.at.as_str(), reading.id))?;
+        let used: f64 = mine()
+            .filter(|reading| (reading.at.as_str(), reading.id) < (first.at.as_str(), first.id))
+            .filter_map(|reading| reading.used_g)
+            .sum();
+        Some(first.gross_g? - spool.sealed_g? + used)
+    }
+
     fn empty(&self, spool: &Spool) -> Option<(f64, f64, f64)> {
+        let guess = || {
+            self.guess(spool)
+                .filter(|guess| *guess > 0.0)
+                .map(|guess| (guess, guess, guess))
+        };
+        self.known_empty(spool).or_else(guess)
+    }
+
+    /// Empty weights: best, lightest and heaviest.
+    fn known_empty(&self, spool: &Spool) -> Option<(f64, f64, f64)> {
         if let Some(own) = spool.empty_g {
             return Some((own, own, own));
         }
@@ -255,13 +283,29 @@ impl Book {
 
     fn left(&self, index: usize) -> Option<Left> {
         let spool = &self.stock.spools[index];
-        let gross = self.gross_now(spool.id)?;
+        let Some(gross) = self.gross_now(spool.id) else {
+            let left = round(spool.sealed_g? - self.used(spool.id));
+            return Some(Left {
+                best: left,
+                low: left,
+                high: left,
+            });
+        };
         let (best, lightest, heaviest) = self.empty(spool)?;
         Some(Left {
             best: round(gross - best),
             low: round(gross - heaviest),
             high: round(gross - lightest),
         })
+    }
+
+    fn used(&self, spool: i64) -> f64 {
+        let mine = self.stock.readings.iter().filter(|reading| reading.spool_id == spool);
+        mine.filter_map(|reading| reading.used_g).sum()
+    }
+
+    fn is_sealed(&self, spool: &Spool) -> bool {
+        spool.sealed_g.is_some() && !self.stock.readings.iter().any(|reading| reading.spool_id == spool.id)
     }
 
     fn open(&self, spool: i64) -> impl Iterator<Item = &Reservation> {
@@ -286,7 +330,7 @@ impl Book {
     ) -> Result<(), String> {
         let gross = event.gross_g.ok_or("weigh needs gross_g, the scale weight with the spool")?;
         positive(event.gross_g, "gross_g")?;
-        if let Some((_, lightest, _)) = self.empty(&self.stock.spools[index])
+        if let Some((_, lightest, _)) = self.known_empty(&self.stock.spools[index])
             && gross < lightest
         {
             return Err(format!(
@@ -321,8 +365,36 @@ impl Book {
                 }
             }
         }
+        let first = self.last_scale(event.spool).is_none();
         self.read(event, Some(gross), None, None, at);
+        if first {
+            self.opened(index, result, warnings);
+        }
         Ok(())
+    }
+
+    /// An unopened roll's first weigh-in.
+    fn opened(&self, index: usize, result: &mut Map<String, Value>, warnings: &mut Vec<String>) {
+        let spool = &self.stock.spools[index];
+        let (Some(full), Some(guess)) = (spool.sealed_g, self.guess(spool)) else {
+            return;
+        };
+        let guess = round(guess);
+        match self.known_empty(spool) {
+            Some((known, ..)) if (known - guess).abs() > LABEL_GAP_G => warnings.push(format!(
+                "The {full} g on the label would make the empty spool {guess} g, but it's recorded as {known} g. Check the label, the spool type and the scale."
+            )),
+            Some(_) => {}
+            None if guess <= 0.0 => warnings.push(format!(
+                "That's less than the {full} g on the label, so the empty weight can't be estimated. Was it used before this?"
+            )),
+            None => {
+                result.insert("estimated_empty_g".into(), json!(guess));
+                if guess < full * LIGHT_SPOOL {
+                    warnings.push(format!("That leaves only {guess} g for the empty spool. Was it used before this?"));
+                }
+            }
+        }
     }
 
     fn use_up(
@@ -353,6 +425,14 @@ impl Book {
             }
         }
         match self.last_scale(event.spool) {
+            None if self.stock.spools[index].sealed_g.is_some() => {
+                if self.is_sealed(&self.stock.spools[index]) {
+                    warnings.push(
+                        "It hasn't been weighed since it was opened, so what's left comes from the label. Weigh it when you can."
+                            .into(),
+                    );
+                }
+            }
             None => warnings.push("It has never been weighed, so the filament left is still unknown.".into()),
             Some(scale) if scale.at > at => warnings.push(
                 "It was weighed after this print, so the scale already counted it. Logged, but not subtracted again.".into(),
@@ -524,6 +604,11 @@ impl Book {
             }
             spool.home_id = Some(home.id);
         }
+        positive(fix.sealed_g, "sealed_g")?;
+        if fix.sealed_g.is_some() && spool.sealed_g.is_none() {
+            return Err("It wasn't added as a sealed roll, so it has no label weight to fix".into());
+        }
+        spool.sealed_g = fix.sealed_g.or(spool.sealed_g);
         spool.empty_g = event.empty_g.or(spool.empty_g);
         if let Some(lot) = text(&fix.lot) {
             spool.lot = Some(lot.into());
@@ -538,6 +623,7 @@ impl Book {
                 spool.home_id.into(),
                 text(&fix.lot).into(),
                 text(&fix.notes).into(),
+                spool.sealed_g.into(),
             ],
         );
         self.stock.spools[index] = spool;
@@ -719,6 +805,9 @@ impl Book {
         if spool.finished != 0 {
             result.insert("finished".into(), true.into());
         } else {
+            if self.is_sealed(spool) {
+                result.insert("sealed".into(), true.into());
+            }
             let left = self.left(index);
             result.insert("remaining_g".into(), json!(left.map(|left| left.best)));
             if let Some(left) = left.filter(|left| left.low != left.high) {
@@ -785,7 +874,8 @@ pub fn definition() -> Value {
         "description": "Record what happened to Mike's filament spools: weighed one, printed with one, moved one, dried one, \
             set some aside for a project, used one up, or fixed a mistake. Spools are named by sticker number, so use find_spools first if he gives a color. \
             Events happen in order, and all are saved or none. Tell him what's left and any warnings.\n\
-            - weigh: gross_g, when it isn't printing. less_than_expected_g or more_than_expected_g is waste, or a canceled print, since the last weigh-in\n\
+            - weigh: gross_g, when it isn't printing. less_than_expected_g or more_than_expected_g is waste, or a canceled print, since the last weigh-in. \
+            For a roll that was sealed, weigh it once it's out of the bag and before its first print. That gives estimated_empty_g, which comes from the label, so don't use it for a shared empty weight\n\
             - use: used_g, the expected grams from the slicer. Log this when you send a print to the printer, for every spool it uses, and don't log it again when it ends. \
             Add project if the filament was reserved. A failed or canceled print doesn't need undoing, because the next weigh-in corrects it\n- move: place, or \"home\"\n- dry: when it was dried\n\
             - reserve: reserve_g and project\n- release: project, to free what it held\n\
@@ -819,6 +909,7 @@ pub fn definition() -> Value {
                                 "properties": {
                                     "brand": text(""), "line": text(""), "material": text(""), "color": text(""),
                                     "diameter_mm": { "type": "number" },
+                                    "sealed_g": grams("Net grams on a sealed roll's label"),
                                     "spool_type": text("Name of a known empty spool design"),
                                     "home": text("The box it belongs in"),
                                     "lot": text(""), "notes": text("Replaces the notes")

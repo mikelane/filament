@@ -81,7 +81,7 @@ pub const SNAPSHOT_SQL: [&str; 7] = [
     "SELECT p.id, p.name, p.kind, p.capacity, p.retired_at IS NOT NULL AS retired,
        COALESCE((SELECT s.beads_due <= date('now') FROM place_status s WHERE s.place_id = p.id), 0) AS beads_overdue
      FROM places p ORDER BY p.id",
-    "SELECT id, filament_id, spool_type_id, empty_g, place_id, slot, home_id, lot, finished_at IS NOT NULL AS finished FROM spools ORDER BY id",
+    "SELECT id, filament_id, spool_type_id, empty_g, sealed_g, place_id, slot, home_id, lot, finished_at IS NOT NULL AS finished FROM spools ORDER BY id",
     // Open reservations, and those a finished spool gave up.
     "SELECT v.id, v.project, v.spool_id, v.closed_at IS NOT NULL AS closed,
        MAX(0, v.grams - COALESCE((SELECT SUM(used_g) FROM readings u WHERE u.reservation_id = v.id), 0)) AS open_g
@@ -132,6 +132,8 @@ pub struct Spool {
     pub spool_type_id: Option<i64>,
     /// This spool's own measured empty weight, which beats its type's.
     pub empty_g: Option<f64>,
+    /// The label's net weight, if it was added unopened.
+    pub sealed_g: Option<f64>,
     pub place_id: Option<i64>,
     pub slot: Option<String>,
     pub home_id: Option<i64>,

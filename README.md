@@ -26,6 +26,9 @@ It is built for one person, so it has no accounts, settings or web interface.
 
 A print is logged at its expected weight when it is sent. The next weigh-in corrects it, and shows the waste.
 
+A roll still in its vacuum seal counts as full, using the net weight on its label. Its first weigh-in marks it as
+opened and estimates what the empty spool weighs.
+
 Every write takes a `key`. Repeating a call with the same key returns the first result and changes nothing.
 
 ## Test
